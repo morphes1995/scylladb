@@ -536,7 +536,6 @@ private:
     std::unique_ptr<file_writer> _index_writer;
     bool _tombstone_written = false;
     bool _static_row_written = false;
-    bool _payload_extracted_to_blobstore = false;
     // The length of partition header (partition key, partition deletion and static row, if present)
     // as written to the data file
     // Used for writing promoted index
@@ -602,6 +601,9 @@ private:
     large_data_stats_entry _row_size_entry;
     large_data_stats_entry _cell_size_entry;
     large_data_stats_entry _elements_in_collection_entry;
+
+    lw_shared_ptr<db::payload_flush_state> _payload_flush_state;
+    gc_clock::time_point _create_time;
 
     void init_file_writers();
 
@@ -793,6 +795,8 @@ public:
                         .threshold = _sst.get_large_data_handler().get_collection_elements_count_threshold(),
                     }
                 )
+        , _payload_flush_state(make_lw_shared<db::payload_flush_state>())
+        , _create_time(gc_clock::now())
     {
         // This can be 0 in some cases, which is albeit benign, can wreak havoc
         // in lower-level writer code, so clamp it to [1, +inf) here, which is
@@ -1317,10 +1321,7 @@ stop_iteration writer::consume(clustering_row&& cr) {
 
 
     if(_blobstore != nullptr && _schema.is_s3_object_meta_table()){
-        auto extracted = _blobstore->add_payload(_schema, cr.cells(), _cfg.object_payload_inline_threshold_when_flush, false).get();
-        if (extracted.value_or(false)){
-            _payload_extracted_to_blobstore = true;
-        }
+        _blobstore->add_payload_on_flush(_schema, cr.cells(), _cfg.object_payload_inline_threshold_when_flush, _payload_flush_state).get();
     }
 
     write_clustered(cr);
@@ -1487,10 +1488,8 @@ void writer::consume_end_of_stream() {
         _sst._schema->get_partitioner().name(), _sst._schema->bloom_filter_fp_chance(),
         _sst._schema, _sst.get_first_decorated_key(), _sst.get_last_decorated_key(), _enc_stats);
     close_data_writer();
-    if(_blobstore
-       && _schema.is_s3_object_meta_table()
-       && _payload_extracted_to_blobstore){
-        _blobstore->flush().get(); // if there are payloads extracted to blobstore, make sure all payload persist on blobstore
+    if (_payload_flush_state->bytes > 0) {
+        _blobstore->flush(_payload_flush_state);
     }
     _sst.write_summary();
     _sst.maybe_rebuild_filter_from_index(_num_partitions_consumed);
@@ -1513,6 +1512,8 @@ void writer::consume_end_of_stream() {
     });
     _sst.write_scylla_metadata(_shard, std::move(features), std::move(identifier), std::move(ld_stats), std::move(ts_stats));
     _sst.seal_sstable(_cfg.backup).get();
+    slogger.debug("cf {} sstable component sealed, time taken: {}",
+                 _schema.cf_name(), gc_clock::now() - _create_time);
 }
 
 std::unique_ptr<sstable_writer::writer_impl> make_writer(sstable& sst,

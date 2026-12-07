@@ -15,6 +15,7 @@ target_sources(db
     commitlog/commitlog_entry.cc
     blobstore/blobstore.cc
     blobstore/blob.cc
+    blobstore/blob_buffered_writer.cc
     data_listeners.cc
     functions/function.cc
     hints/internal/hint_endpoint_manager.cc

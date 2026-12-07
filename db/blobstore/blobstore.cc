@@ -1,5 +1,6 @@
 #include "blobstore.hh"
 #include <seastar/core/coroutine.hh>
+#include <seastar/core/fstream.hh>
 #include <seastar/core/future-util.hh>
 #include <seastar/core/sleep.hh>
 
@@ -7,6 +8,7 @@
 #include <boost/range/adaptor/map.hpp>
 #include <boost/range/adaptor/reversed.hpp>
 
+#include "blob_file_impl.hh"
 #include "utils/disk-error-handler.hh"
 #include "utils/runtime.hh"
 #include "checked-file-impl.hh"
@@ -59,6 +61,7 @@ db::blobstore_config db::blobstore_config::from_db_config(const db::config& cfg)
 db::blobstore::blobstore(blobstore_config &&cfg):
     _cfg(std::move(cfg))
     ,_blob_create_semaphore(1)
+    ,_buffered_writer(this)
     ,_reserved_sync_write_blobs(cfg.max_reserve_blobs)
     ,_sync_write_blobs_reserver(make_ready_future<>())
 {
@@ -109,6 +112,9 @@ future<> db::blobstore::init(){
                   " blob_id {}, ts_base_id {} ",
                   _sync_write_blobs.size(), _blobs.size(), _reserved_sync_write_blobs.size(),
                   blob_id, base_id);
+
+    // init blob_buffered_writer
+    co_await _buffered_writer.init();
 }
 
 
@@ -139,10 +145,11 @@ db::blobstore::init_blobs_status(std::map<blob_id_type, blob_ptr>& blobs, bool s
     }
 
     // 2 probe the may_half_full_blob real file pos
-    auto file_pos = co_await may_half_full_blob_it->second->probe_actual_file_position();
+    auto file_pos = co_await may_half_full_blob_it->second->probe_actual_file_position(synced);
+    SCYLLA_ASSERT( file_pos % may_half_full_blob_it->second->get_alignment() == 0);
+
     may_half_full_blob_it->second->set_file_pos(file_pos);
-    SCYLLA_ASSERT(file_pos <= may_half_full_blob_it->second->get_max_size());
-    if(may_half_full_blob_it->second->get_max_size() == file_pos){
+    if(may_half_full_blob_it->second->get_max_size() <= file_pos){
         may_half_full_blob_it->second->set_sealed();
     }
 
@@ -175,10 +182,9 @@ db::blobstore::find_may_half_full_blob(const std::map<blob_id_type, blob_ptr>& b
 }
 
 
-future<std::optional<bool>>
-db::blobstore::add_payload(const schema& schema, row& row,
-                           size_t object_payload_inline_threshold,
-                           bool sync) {
+template <typename Append>
+future<std::optional<bool>> db::blobstore::extract_and_append_payload(const schema& schema, row& row,
+        size_t object_payload_inline_threshold, Append append) {
     object_meta_columns cols(schema);
 
     if (!read_cell_value<bool>(row, cols.inlined, *boolean_type)) {
@@ -197,7 +203,7 @@ db::blobstore::add_payload(const schema& schema, row& row,
     }
 
     // Flush payload to blobstore and get storage coordinates
-    auto pos = co_await append_payload(payload_cv.value(), payload_cv.value_size(), sync);
+    auto pos = co_await append(payload_cv.value(), payload_cv.value_size());
     bslogger.debug("payload flushed to blob {}, offset {}", pos.blob_id, pos.offset);
 
     api::timestamp_type ts = payload_cv.timestamp();
@@ -231,27 +237,25 @@ db::blobstore::read_payload(const schema& schema, row& row) {
     set_live_cell(row, cols.payload, ts, fragmented_temporary_buffer::view(payload_buf));
 }
 
-future<db::payload_pos>
-db::blobstore::append_payload(managed_bytes_view payload_view, size_t size, bool sync){
-    SCYLLA_ASSERT( size > 0 );
-    if(sync){
+future<std::optional<bool>>
+db::blobstore::add_payload_before_commitlog(const schema& schema, row& row, size_t threshold) {
+    return extract_and_append_payload(schema, row, threshold, [this](managed_bytes_view payload, size_t size) -> future<payload_pos> {
         auto b = co_await writing_sync_write_blob(size);
-        auto pos = co_await b->append(payload_view, size, true);
-        co_return pos;
-    }else{
-        auto b = co_await writing_blob(size);
-        auto pos = co_await b->append(payload_view, size, false);
-        co_return pos;
-    }
+        co_return co_await b->append(payload, size);
+    });
 }
 
-future<>
-db::blobstore::flush(){
-    auto b = co_await writing_blob(0);
-    SCYLLA_ASSERT(!b->sync_write());
-    co_await b->flush();
+future<std::optional<bool>>
+db::blobstore::add_payload_on_flush(const schema& schema, row& row,
+        size_t threshold, lw_shared_ptr<payload_flush_state>& state) {
+    return extract_and_append_payload(schema, row, threshold, [this, &state](managed_bytes_view payload, size_t size) {
+        return make_ready_future<payload_pos>(_buffered_writer.append_record(payload, size, state));
+    });
 }
 
+void db::blobstore::flush(lw_shared_ptr<db::payload_flush_state> state){
+    _buffered_writer.finish(state);
+}
 
 future<fragmented_temporary_buffer>
 db::blobstore::read_payload(blob_id_type blob_id, blob_offset_type offset, int64_t size){

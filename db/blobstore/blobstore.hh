@@ -6,15 +6,15 @@
 #include <seastar/core/rwlock.hh>
 #include <seastar/core/queue.hh>
 #include "db/config.hh"
+#include "sstables/file_writer.hh"
 #include "utils/flush_queue.hh"
 #include "mutation/mutation_fragment.hh"
+#include "blob_buffered_writer.hh"
+#include "payload_info.hh"
 
 using namespace seastar;
 
 namespace db{
-
-using blob_id_type = uint64_t;
-using blob_offset_type = uint32_t;
 
 static const size_t max_cpu_bits = 10; // 1024 cpus. should be enough for anyone
 static const size_t max_base_bits = 8 * sizeof(blob_id_type) - max_cpu_bits;
@@ -24,6 +24,8 @@ static const blob_id_type cpu_mask = ~base_mask;
 struct blobstore_config{
     sstring blobstore_dir_location;
     uint64_t blob_size_in_mb;
+    uint32_t blob_writer_buffer_size = 256 * 1024;
+    uint16_t blob_writer_buffer_write_behind = 8;
     // Max number of blob file to keep in pre-created reserve map.
     uint16_t max_reserve_blobs;
 
@@ -50,28 +52,8 @@ struct blob_descriptor{
         bool sync_write(){ return _sync_write; };
 };
 
-
-struct payload_pos{
-    blob_id_type blob_id;
-    blob_offset_type offset;
-};
-
-struct object_meta_columns {
-    const column_definition* inlined;
-    const column_definition* payload;
-    const column_definition* blob_id;
-    const column_definition* offset;
-    const column_definition* size;
-
-    explicit object_meta_columns(const schema& s)
-        : inlined(s.get_column_definition(bytes("inlined")))
-        , payload(s.get_column_definition(bytes("payload")))
-        , blob_id(s.get_column_definition(bytes("blob_id")))
-        , offset(s.get_column_definition(bytes("offset")))
-        , size(s.get_column_definition(bytes("size"))) {}
-};
-
 class blob;
+
 class blobstore{
 public:
     using blob_ptr = ::shared_ptr<blob>;
@@ -81,17 +63,20 @@ public:
     blobstore_config _cfg;
     blobstore(blobstore_config &&cfg);
     future<> init();
+    future<blob_ptr> writing_blob(size_t size);
 
     buffer_type acquire_buffer(size_t s, size_t alignment);
     // return whether payload extract to blobstore or not
-    future<std::optional<bool>> add_payload(const schema& schema, row& row, size_t object_payload_inline_threshold, bool sync);
+    future<std::optional<bool>> add_payload_before_commitlog(const schema&, row&, size_t threshold);
+    future<std::optional<bool>> add_payload_on_flush(const schema&, row&, size_t threshold, lw_shared_ptr<payload_flush_state>&);
+    void flush(lw_shared_ptr<db::payload_flush_state> state);
     future<> read_payload(const schema& schema, row& row);
-    future<> flush();
 private:
     blob_id_type blob_id =0;
 
     semaphore _blob_create_semaphore;  // protect blob file creation without o_dsync
     std::map<blob_id_type, blob_ptr> _blobs; // blob file without o_dsync
+    blob_buffered_writer _buffered_writer;
 
     std::map<blob_id_type, blob_ptr> _sync_write_blobs; // blob file with o_dsync
     queue<blob_ptr> _reserved_sync_write_blobs; //  pre-created blob file with o_dsync
@@ -107,7 +92,6 @@ private:
         return ++ blob_id;
     }
 
-    future<blob_ptr> writing_blob(size_t size);
     future<blob_ptr> new_blob(bool sync_write);
 
     future<blob_ptr> writing_sync_write_blob(size_t size);
@@ -119,8 +103,8 @@ private:
     future<> init_blobs_status(std::map<blob_id_type, blob_ptr>& blobs, bool synced);
     future<blob_id_type> find_may_half_full_blob(const std::map<blob_id_type, blob_ptr>& blobs);
 
-    // append payload to blob persistently
-    future<payload_pos> append_payload(managed_bytes_view payload_view, size_t size, bool sync);
+    template <typename Append>
+    future<std::optional<bool>> extract_and_append_payload(const schema&, row&, size_t threshold, Append append);
     future<fragmented_temporary_buffer> read_payload(blob_id_type blob_id, blob_offset_type offset, int64_t size);
 
     template <typename T>
@@ -165,16 +149,17 @@ public:
     }
     void set_sealed() { _sealed = true; };
     void set_file_pos(uint64_t file_pos) { _file_pos = file_pos; };
+    file get_backed_file() { return _f; };
     size_t get_max_size(){ return _max_size; };
+    size_t get_alignment(){ return _alignment; };
     uint64_t get_file_pos(){ return _file_pos; };
     bool sealed(){ return _sealed; };
-    future<uint64_t> probe_actual_file_position();
+    future<uint64_t> probe_actual_file_position(bool is_sync);
     future<bool> has_valid_header();
-
     bool sync_write() { return _desc.sync_write(); };
-    future<payload_pos> append(managed_bytes_view payload_view, size_t size, bool need_flush);
+
+    future<payload_pos> append(managed_bytes_view payload_view, size_t size);
     future<fragmented_temporary_buffer> read(blob_offset_type offset, size_t size);
-    future<> flush();
 
 private:
     blobstore *_bs;
@@ -189,7 +174,7 @@ private:
 
     rwlock _lock; // used as a barrier between write & flush
     bool _sealed = false;
-    future<> do_flush(uint64_t pos, bool force = false);
+    future<> do_flush(uint64_t pos);
 };
 
 }

@@ -786,8 +786,7 @@ database::init_commitlog() {
 
 future<> database::init_blobstore(){
     db::blobstore_config cfg = db::blobstore_config::from_db_config(_cfg);
-    db::blobstore bs(std::move(cfg));
-    _blobstore = std::make_unique<db::blobstore>(std::move(bs));
+    _blobstore = std::make_unique<db::blobstore>(std::move(cfg));
     co_await _blobstore->init();
 }
 
@@ -1938,7 +1937,7 @@ future<> database::do_apply(schema_ptr s, const frozen_mutation& m, tracing::tra
         mutation_partition& mp = origin_mutation.partition();
         for (rows_entry& re : mp.mutable_clustered_rows()) {
             deletable_row& row = re.row();
-            auto payload_extracted = co_await _blobstore->add_payload(*s, row.cells(), _cfg.object_payload_inline_threshold(), true);
+            auto payload_extracted = co_await _blobstore->add_payload_before_commitlog(*s, row.cells(), _cfg.object_payload_inline_threshold());
             if(payload_extracted.value_or(false)){
                 mutation_updated = true;
             }

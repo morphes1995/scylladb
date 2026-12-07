@@ -785,7 +785,7 @@ database::init_commitlog() {
 }
 
 future<> database::init_blobstore(){
-    db::blobstore_config cfg = db::blobstore_config::from_db_config(_cfg);
+    db::blobstore_config cfg = db::blobstore_config::from_db_config(_cfg, _dbcfg.blobstore_blob_reserve_scheduling_group);
     _blobstore = std::make_unique<db::blobstore>(std::move(cfg));
     co_await _blobstore->init();
 }

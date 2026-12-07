@@ -50,11 +50,12 @@ sstring db::blob_descriptor::filename() const {
            + ( _sync_write ? SYNC_SUFFIX : SUFFIX );
 }
 
-db::blobstore_config db::blobstore_config::from_db_config(const db::config& cfg){
+db::blobstore_config db::blobstore_config::from_db_config(const db::config& cfg,  seastar::scheduling_group sg){
     db::blobstore_config c;
     c.blobstore_dir_location = cfg.blobstore_directory();
     c.blob_size_in_mb = cfg.blob_size_mb();
     c.max_reserve_blobs = cfg.max_reserve_blobs();
+    c.blob_reserve_sched_group = std::move(sg);
     return c;
 }
 
@@ -102,8 +103,9 @@ future<> db::blobstore::init(){
     // base blob_id : [shard_id | ts_base_id]
     blob_id = ( blob_id_type(this_shard_id()) << max_base_bits ) | base_id;
 
-    // start background task to reserve sync write blobs in low priority
-    _sync_write_blobs_reserver = reserve_sync_write_blobs();
+    // start background task in lower priority to reserve sync write blobs in low priority
+    _sync_write_blobs_reserver = with_scheduling_group(_cfg.blob_reserve_sched_group,
+                                                       [this] { return reserve_sync_write_blobs(); });
 
     bslogger.info("blobs init finished. there are "
                   " {} sync-write-blobs,"
@@ -391,6 +393,7 @@ future<db::blobstore::blob_ptr> db::blobstore::new_sync_write_blob(){
             on_internal_error(bslogger, format("dma_write returned 0: max_size={} rem={} iovec.n={}", max_size, rem, n));
         }
         rem -= s;
+        co_await coroutine::maybe_yield();
     }
 
     // sync metadata (size/written)

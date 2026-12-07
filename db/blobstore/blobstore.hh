@@ -28,8 +28,9 @@ struct blobstore_config{
     uint16_t blob_writer_buffer_write_behind = 8;
     // Max number of blob file to keep in pre-created reserve map.
     uint16_t max_reserve_blobs;
+    seastar::scheduling_group blob_reserve_sched_group;
 
-    static blobstore_config from_db_config(const db::config& cfg);
+    static blobstore_config from_db_config(const db::config& cfg, seastar::scheduling_group sg);
 };
 
 struct blob_descriptor{

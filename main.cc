@@ -1084,6 +1084,7 @@ To start the scylla server proper, simply invoke as: scylla server (or just scyl
             dbcfg.gossip_scheduling_group = make_sched_group("gossip", "gms", 1000);
             dbcfg.commitlog_scheduling_group = make_sched_group("commitlog", "clog", 1000);
             dbcfg.schema_commitlog_scheduling_group = make_sched_group("schema_commitlog", "sclg", 1000);
+            dbcfg.blobstore_blob_reserve_scheduling_group = make_sched_group("bs_blob_reserve", "bsbr", 5);
             dbcfg.available_memory = memory::stats().total_memory();
 
             // Make sure to initialize the scheduling group keys at a point where we are sure

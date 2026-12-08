@@ -541,13 +541,13 @@ db::config::config(std::shared_ptr<db::extensions> exts)
     /**
     * @Group Commit log settings
     */
-    , commitlog_sync(this, "commitlog_sync", value_status::Used, "periodic",
+    , commitlog_sync(this, "commitlog_sync", value_status::Used, "batch",
         "The method that Scylla uses to acknowledge writes in milliseconds:\n"
         "* periodic: Used with commitlog_sync_period_in_ms (Default: 10000 - 10 seconds ) to control how often the commit log is synchronized to disk. Periodic syncs are acknowledged immediately.\n"
         "* batch: Used with commitlog_sync_batch_window_in_ms (Default: disabled ``**``) to control how long Scylla waits for other writes before performing a sync. When using this method, writes are not acknowledged until fsynced to disk.\n"
         "\n"
         "Related information: Durability")
-    , commitlog_segment_size_in_mb(this, "commitlog_segment_size_in_mb", value_status::Used, 64,
+    , commitlog_segment_size_in_mb(this, "commitlog_segment_size_in_mb", value_status::Used, 256,
         "Sets the size of the individual commitlog file segments. A commitlog segment may be archived, deleted, or recycled after all its data has been flushed to SSTables. This amount of data can potentially include commitlog segments from every table in the system. The default size is usually suitable for most commitlog archiving, but if you want a finer granularity, 8 or 16 MB is reasonable. See Commit log archive configuration.\n"
         "\n"
         "Related information: Commit log archive configuration")
@@ -1116,9 +1116,13 @@ db::config::config(std::shared_ptr<db::extensions> exts)
 
     , blob_size_mb(this, "blob_size_mb", value_status::Used, 2048, "specify blob file max size in mb")
     , max_reserve_blobs(this, "max_reserve_blobs", value_status::Used, 4, "specify max blobs count pre-created for use")
-    , object_payload_inline_threshold(this, "object_payload_inline_threshold", value_status::Used, 4096, "object payload will extract to blobstore before cl if it's size greater than this param")
-    , object_payload_inline_threshold_when_flush(this, "object_payload_inline_threshold_when_flush", value_status::Used, 0,
-                                                 "object payload will extract to blobstore when memtable flush if it's size greater than this param")
+    , enable_extraction_payload_before_cl(this, "enable_extraction_payload_before_cl", value_status::Used, false, "try extract payload before write commit log or not")
+    , object_payload_extract_threshold_before_cl(this, "object_payload_extract_threshold_before_cl", value_status::Used, 64, "object payload will extract to blobstore before cl "
+                                                                                                                    "if it's size greater than or equal to this param, default 64KB")
+    , blob_writer_buffer_size(this, "blob_writer_buffer_size", value_status::Used, 128 * 1024, "buffer size of buffered blob writer")
+    , blob_writer_buffer_write_behind(this, "blob_writer_buffer_write_behind", value_status::Used, 256, "max number flushing buffers for a blob writer")
+    , object_payload_extract_threshold_when_flush(this, "object_payload_extract_threshold_when_flush", value_status::Used, 0,
+                                                 "object payload will extract to blobstore when memtable flush if it's size greater than or equal to this param")
 
     , sanitizer_report_backtrace(this, "sanitizer_report_backtrace", value_status::Used, false,
             "In debug mode, report log-structured allocator sanitizer violations with a backtrace. Slow.")

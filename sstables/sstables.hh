@@ -116,7 +116,7 @@ struct sstable_writer_config {
     size_t summary_byte_cost;
     sstring origin;
 
-    size_t object_payload_inline_threshold_when_flush;
+    size_t object_payload_extract_threshold_when_flush;
 
 private:
     explicit sstable_writer_config() {}

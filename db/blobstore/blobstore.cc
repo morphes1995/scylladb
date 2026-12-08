@@ -54,6 +54,8 @@ db::blobstore_config db::blobstore_config::from_db_config(const db::config& cfg,
     db::blobstore_config c;
     c.blobstore_dir_location = cfg.blobstore_directory();
     c.blob_size_in_mb = cfg.blob_size_mb();
+    c.blob_writer_buffer_size = cfg.blob_writer_buffer_size();
+    c.blob_writer_buffer_write_behind = cfg.blob_writer_buffer_write_behind();
     c.max_reserve_blobs = cfg.max_reserve_blobs();
     c.blob_reserve_sched_group = std::move(sg);
     return c;
@@ -186,7 +188,7 @@ db::blobstore::find_may_half_full_blob(const std::map<blob_id_type, blob_ptr>& b
 
 template <typename Append>
 future<std::optional<bool>> db::blobstore::extract_and_append_payload(const schema& schema, row& row,
-        size_t object_payload_inline_threshold, Append append) {
+        size_t threshold, Append append) {
     object_meta_columns cols(schema);
 
     if (!read_cell_value<bool>(row, cols.inlined, *boolean_type)) {
@@ -196,11 +198,11 @@ future<std::optional<bool>> db::blobstore::extract_and_append_payload(const sche
 
     atomic_cell_view payload_cv = row.cell_at(cols.payload->id).as_atomic_cell(*cols.payload);
     bslogger.debug("before append_payload, cf: {} payload size: {}, threshold {}",
-                   schema.cf_name(), payload_cv.value_size(), object_payload_inline_threshold);
+                   schema.cf_name(), payload_cv.value_size(), threshold);
 
-    if (payload_cv.value_size() <= object_payload_inline_threshold) {
+    if (payload_cv.value_size() < threshold || payload_cv.value_size() == 0) {
         bslogger.debug("payload is too small ({} <= {}), skip add to blobstore.",
-                       payload_cv.value_size(), object_payload_inline_threshold);
+                       payload_cv.value_size(), threshold);
         co_return false;
     }
 
@@ -347,6 +349,8 @@ future<> db::blobstore::reserve_sync_write_blobs() {
             break;
         }
         try {
+            // todo when _reserved_sync_write_blobs reach low water mark , increase io priority , data among all shards may be not even
+            // todo handle disk full error
             auto blob = co_await new_sync_write_blob();
             auto blob_name = blob->name();
             auto ret = _reserved_sync_write_blobs.push(std::move(blob));
@@ -370,14 +374,14 @@ future<db::blobstore::blob_ptr> db::blobstore::new_sync_write_blob(){
     auto f = co_await open_file_dma(_cfg.blobstore_dir_location + "/" + d.filename(), open_flags::rw | open_flags::create);
     co_await f.allocate(0, max_size);
     size_t align = f.disk_write_dma_alignment();
-    size_t buf_size = align_up<size_t>(128 * 1024, size_t(align));
+    size_t buf_size = align_up<size_t>(16 * 1024, size_t(align));
     size_t zerofill_size = max_size;
     auto rem = zerofill_size;
 
     auto buf = temporary_buffer<char>::aligned(align, buf_size);
     std::fill(buf.get_write(), buf.get_write() + buf.size(), 0);
     while (rem != 0) {
-        static constexpr size_t max_write = 4 * 1024 * 1024;
+        static constexpr size_t max_write = 128 * 1024;
         auto n = std::min(max_write / buf_size, 1 + rem / buf_size);
 
         std::vector<iovec> v;

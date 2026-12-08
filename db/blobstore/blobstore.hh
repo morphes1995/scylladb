@@ -24,8 +24,8 @@ static const blob_id_type cpu_mask = ~base_mask;
 struct blobstore_config{
     sstring blobstore_dir_location;
     uint64_t blob_size_in_mb;
-    uint32_t blob_writer_buffer_size = 256 * 1024;
-    uint16_t blob_writer_buffer_write_behind = 8;
+    uint32_t blob_writer_buffer_size;
+    uint16_t blob_writer_buffer_write_behind;
     // Max number of blob file to keep in pre-created reserve map.
     uint16_t max_reserve_blobs;
     seastar::scheduling_group blob_reserve_sched_group;

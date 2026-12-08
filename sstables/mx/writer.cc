@@ -1321,7 +1321,7 @@ stop_iteration writer::consume(clustering_row&& cr) {
 
 
     if(_blobstore != nullptr && _schema.is_s3_object_meta_table()){
-        _blobstore->add_payload_on_flush(_schema, cr.cells(), _cfg.object_payload_inline_threshold_when_flush, _payload_flush_state).get();
+        _blobstore->add_payload_on_flush(_schema, cr.cells(), _cfg.object_payload_extract_threshold_when_flush, _payload_flush_state).get();
     }
 
     write_clustered(cr);

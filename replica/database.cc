@@ -1931,13 +1931,13 @@ future<> database::do_apply(schema_ptr s, const frozen_mutation& m, tracing::tra
         }
     }
 
-    if(s->is_s3_object_meta_table()){
+    if(s->is_s3_object_meta_table() && _cfg.enable_extraction_payload_before_cl()){
         std::optional<bool> mutation_updated = false;
         mutation origin_mutation = m.unfreeze(s);
         mutation_partition& mp = origin_mutation.partition();
         for (rows_entry& re : mp.mutable_clustered_rows()) {
             deletable_row& row = re.row();
-            auto payload_extracted = co_await _blobstore->add_payload_before_commitlog(*s, row.cells(), _cfg.object_payload_inline_threshold());
+            auto payload_extracted = co_await _blobstore->add_payload_before_commitlog(*s, row.cells(), _cfg.object_payload_extract_threshold_before_cl());
             if(payload_extracted.value_or(false)){
                 mutation_updated = true;
             }

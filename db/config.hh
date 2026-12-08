@@ -426,8 +426,11 @@ public:
 
     named_value<uint32_t> blob_size_mb;
     named_value<uint16_t> max_reserve_blobs;
-    named_value<uint32_t> object_payload_inline_threshold;
-    named_value<uint32_t> object_payload_inline_threshold_when_flush;
+    named_value<bool> enable_extraction_payload_before_cl;
+    named_value<uint32_t> object_payload_extract_threshold_before_cl;
+    named_value<uint32_t> blob_writer_buffer_size;
+    named_value<uint16_t> blob_writer_buffer_write_behind;
+    named_value<uint32_t> object_payload_extract_threshold_when_flush;
 
     named_value<bool> sanitizer_report_backtrace;
     named_value<bool> flush_schema_tables_after_modification;

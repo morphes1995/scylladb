@@ -164,47 +164,64 @@ db::blob::append(managed_bytes_view payload_view, size_t size){
     // The write will be allowed to start now, but flush (below) must wait for not only this,
     // but all previous write/flush pairs.
     co_await _pending_ops.run_with_ordered_post_op(off, [&, frag_max_size = blobstore::default_max_fragment_size]() -> future<> {
-            uint64_t written = 0;
-             for(;;){
-                try {
-                    auto bytes = co_await _f.dma_write(off + written, iovecs);
-                    if (written + bytes == size_aligned) {
-                        blogger.debug("payload fully written to {}", _desc.filename());
-                        break;
-                    }
+        if(_bs->_cfg.debug_omit_payload_dma_write){
+            blogger.debug("blob dma write omitted, only debug purpose");
+            _file_pos = off; // do not advance _file_pos
+            co_return;
+        }
 
-                    SCYLLA_ASSERT(bytes % _alignment == 0);
-                    // handle partially write
-                    auto c = bytes / frag_max_size;
-                    auto r = bytes % frag_max_size;
-                    // remove written iovec
-                    iovecs.erase(iovecs.begin(), iovecs.begin() + c);
-                    // update partially written iovec
-                    char* iov_base = reinterpret_cast<char*>(iovecs.front().iov_base);
-                    iovecs.front().iov_base = iov_base + r;
-                    iovecs.front().iov_len -= r;
-
-                    written += bytes;
-                    blogger.warn("payload partial write of {} to {} at {}, rest {}/{} bytes ", bytes, _desc.filename(),  off + written, size_aligned - written, size_aligned);
-                    continue;
-                } catch (...) {
-                    blogger.error("Failed to persist payload to blob for {}: {}", _desc.filename(), std::current_exception());
-                    throw;
+        uint64_t written = 0;
+         for(;;){
+            try {
+                auto bytes = co_await _f.dma_write(off + written, iovecs);
+                if (written + bytes == size_aligned) {
+                    blogger.debug("payload fully written to {}", _desc.filename());
+                    break;
                 }
+
+                SCYLLA_ASSERT(bytes % _alignment == 0);
+                // handle partially write
+                auto c = bytes / frag_max_size;
+                auto r = bytes % frag_max_size;
+                // remove written iovec
+                iovecs.erase(iovecs.begin(), iovecs.begin() + c);
+                // update partially written iovec
+                char* iov_base = reinterpret_cast<char*>(iovecs.front().iov_base);
+                iovecs.front().iov_base = iov_base + r;
+                iovecs.front().iov_len -= r;
+
+                written += bytes;
+                blogger.warn("payload partial write of {} to {} at {}, rest {}/{} bytes ", bytes, _desc.filename(),  off + written, size_aligned - written, size_aligned);
+                continue;
+            } catch (...) {
+                blogger.error("Failed to persist payload to blob for {}: {}", _desc.filename(), std::current_exception());
+                throw;
             }
-        }, [&]() -> future<> {
-            co_await do_flush(flush_pos_tmp);
-        });
+        }
+     }, [&]() -> future<> {
+        co_await do_flush(flush_pos_tmp);
+     });
 
     co_return pos;
 }
 
 future<> db::blob::do_flush(uint64_t pos) {
+    if(_bs->_cfg.debug_omit_payload_flush){
+        blogger.debug("blob flush omitted, only debug purpose");
+        co_return;
+    }
+
     if (pos <= _flush_pos) {
         blogger.debug("blob {} already flushed! ({} <= {})", _desc.filename(), pos, _flush_pos);
         co_return;
     }
     blogger.debug("try flushing payload at {}", pos);
+
+    co_await _bs->begin_flush();
+    auto finally = defer([&] () noexcept {
+        _bs->end_flush();
+    });
+
     try {
         co_await _f.flush();
         _flush_pos = std::max(pos, _flush_pos);

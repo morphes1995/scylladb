@@ -1116,9 +1116,13 @@ db::config::config(std::shared_ptr<db::extensions> exts)
 
     , blob_size_mb(this, "blob_size_mb", value_status::Used, 2048, "specify blob file max size in mb")
     , max_reserve_blobs(this, "max_reserve_blobs", value_status::Used, 4, "specify max blobs count pre-created for use")
-    , enable_extraction_payload_before_cl(this, "enable_extraction_payload_before_cl", value_status::Used, false, "try extract payload before write commit log or not")
-    , object_payload_extract_threshold_before_cl(this, "object_payload_extract_threshold_before_cl", value_status::Used, 64, "object payload will extract to blobstore before cl "
+    , enable_extraction_payload_before_cl(this, "enable_extraction_payload_before_cl", value_status::Used, true, "try extract payload before write commit log or not")
+    , object_payload_extract_threshold_before_cl(this, "object_payload_extract_threshold_before_cl", value_status::Used, 64 * 1024, "object payload will extract to blobstore before cl "
                                                                                                                     "if it's size greater than or equal to this param, default 64KB")
+    , debug_omit_payload_dma_write(this, "debug_omit_payload_dma_write", value_status::Used, false, "when payload append to blob file, omit dma write, debug purpose only")
+    , debug_omit_payload_flush(this, "debug_omit_payload_flush", value_status::Used, false, "when payload append to blob file, omit flush, debug purpose only")
+    , max_active_blob_flushes(this, "max_active_blob_flushes", value_status::Used, 5, "when payload append to blob file, limit the max concurrent flush number each shard, ""default is 5 according to cl, higher concurrent flush may increase latency")
+
     , blob_writer_buffer_size(this, "blob_writer_buffer_size", value_status::Used, 128 * 1024, "buffer size of buffered blob writer")
     , blob_writer_buffer_write_behind(this, "blob_writer_buffer_write_behind", value_status::Used, 256, "max number flushing buffers for a blob writer")
     , object_payload_extract_threshold_when_flush(this, "object_payload_extract_threshold_when_flush", value_status::Used, 0,

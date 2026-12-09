@@ -30,6 +30,10 @@ struct blobstore_config{
     uint16_t max_reserve_blobs;
     seastar::scheduling_group blob_reserve_sched_group;
 
+    bool debug_omit_payload_dma_write;
+    bool debug_omit_payload_flush;
+    uint64_t max_active_blob_flushes;
+
     static blobstore_config from_db_config(const db::config& cfg, seastar::scheduling_group sg);
 };
 
@@ -70,8 +74,10 @@ public:
     // return whether payload extract to blobstore or not
     future<std::optional<bool>> add_payload_before_commitlog(const schema&, row&, size_t threshold);
     future<std::optional<bool>> add_payload_on_flush(const schema&, row&, size_t threshold, lw_shared_ptr<payload_flush_state>&);
-    void flush(lw_shared_ptr<db::payload_flush_state> state);
+    void finish(lw_shared_ptr<db::payload_flush_state> state);
     future<> read_payload(const schema& schema, row& row);
+    future<> begin_flush();
+    void end_flush() noexcept;
 private:
     blob_id_type blob_id =0;
 
@@ -83,20 +89,18 @@ private:
     queue<blob_ptr> _reserved_sync_write_blobs; //  pre-created blob file with o_dsync
     // don't issue a new call of sync_write_blob creation until the old one has terminated
     std::optional<shared_future<with_clock<db::timeout_clock>>> _sync_write_blob_allocating;
+    future<> _sync_write_blobs_reserver;
 
-    std::vector<buffer_type> buffers;
-
+    using timeout_exception_factory = default_timeout_exception_factory;
+    basic_semaphore<timeout_exception_factory> _active_blob_flush_semaphore;
 
     bool _shutdown = false;
 
     blob_id_type next_blob_id(){
         return ++ blob_id;
     }
-
     future<blob_ptr> new_blob(bool sync_write);
-
     future<blob_ptr> writing_sync_write_blob(size_t size);
-    future<> _sync_write_blobs_reserver;
     future<> reserve_sync_write_blobs();
     future<db::blobstore::blob_ptr> new_sync_write_blob();
 

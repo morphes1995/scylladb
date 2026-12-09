@@ -58,6 +58,10 @@ db::blobstore_config db::blobstore_config::from_db_config(const db::config& cfg,
     c.blob_writer_buffer_write_behind = cfg.blob_writer_buffer_write_behind();
     c.max_reserve_blobs = cfg.max_reserve_blobs();
     c.blob_reserve_sched_group = std::move(sg);
+
+    c.debug_omit_payload_dma_write = cfg.debug_omit_payload_dma_write();
+    c.debug_omit_payload_flush = cfg.debug_omit_payload_flush();
+    c.max_active_blob_flushes = cfg.max_active_blob_flushes();
     return c;
 }
 
@@ -67,6 +71,7 @@ db::blobstore::blobstore(blobstore_config &&cfg):
     ,_buffered_writer(this)
     ,_reserved_sync_write_blobs(cfg.max_reserve_blobs)
     ,_sync_write_blobs_reserver(make_ready_future<>())
+    ,_active_blob_flush_semaphore(_cfg.max_active_blob_flushes)
 {
 
 }
@@ -257,7 +262,14 @@ db::blobstore::add_payload_on_flush(const schema& schema, row& row,
     });
 }
 
-void db::blobstore::flush(lw_shared_ptr<db::payload_flush_state> state){
+future<> db::blobstore::begin_flush() {
+    return _active_blob_flush_semaphore.wait();
+}
+void db::blobstore::end_flush() noexcept {
+    _active_blob_flush_semaphore.signal();
+}
+
+void db::blobstore::finish(lw_shared_ptr<db::payload_flush_state> state){
     _buffered_writer.finish(state);
 }
 

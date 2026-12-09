@@ -425,9 +425,14 @@ public:
     named_value<sstring> s3_address;
 
     named_value<uint32_t> blob_size_mb;
+    // sync write blob options
     named_value<uint16_t> max_reserve_blobs;
     named_value<bool> enable_extraction_payload_before_cl;
     named_value<uint32_t> object_payload_extract_threshold_before_cl;
+    named_value<bool> debug_omit_payload_dma_write;
+    named_value<bool> debug_omit_payload_flush;
+    named_value<uint64_t> max_active_blob_flushes;
+    // buffered write blob options
     named_value<uint32_t> blob_writer_buffer_size;
     named_value<uint16_t> blob_writer_buffer_write_behind;
     named_value<uint32_t> object_payload_extract_threshold_when_flush;

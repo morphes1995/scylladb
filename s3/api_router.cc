@@ -29,16 +29,18 @@ s3_req_state
 s3_api_router::init_req_state(std::unique_ptr<request> req){
     s3_req_state state;
     state.method = req.get()->_method;
-    sstring req_url = req->parse_query_param().c_str();
+    sstring req_url = req->parse_query_param();
     arlogger.debug("s3_api_router init req_state of  {} method {}", req_url, state.method);
-    req_url = req_url.substr(1);
-    int pos = req_url.find('/');
-    if (pos >= 0) {
+    if (!req_url.empty() && req_url[0] == '/') {
+        req_url = req_url.substr(1);
+    }
+    auto pos = req_url.find('/');
+    if (pos != sstring::npos) {
         state.bucket = req_url.substr(0, pos);
+        state.object = req_url.substr(pos + 1);
     } else {
         state.bucket = req_url;
     }
-    state.object = req_url.substr(pos+1);
     state.req = std::move(req);
     return state;
 }
@@ -53,7 +55,7 @@ s3_api_router::do_handle_api_request(std::unique_ptr<request> req) {
         co_return co_await handle_object(std::move(state));
     }else{
         // bucket op
-        bucket_handler handle_bucket;
+        bucket_handler handle_bucket(_proxy);
         co_return co_await handle_bucket(std::move(state));
     }
 

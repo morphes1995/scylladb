@@ -154,14 +154,18 @@ schema_ptr base_handler::get_object_metadata_schema() const {
     return _proxy.data_dictionary().find_schema("s3", "object_metadata");
 }
 
-partition_key base_handler::make_object_pk(const sstring& bucket, const sstring& object) const {
+partition_key base_handler::make_bucket_shard_pk(const sstring& bucket, int32_t shard_id) {
     std::vector<bytes> raw_pk;
     raw_pk.push_back(to_bytes(bucket));
-    raw_pk.push_back(int32_type->decompose(bucket_shard(object, 1024)));
+    raw_pk.push_back(int32_type->decompose(shard_id));
     return partition_key::from_exploded(raw_pk);
 }
 
-clustering_key base_handler::make_object_ck(const sstring& object, std::optional<int64_t> version) const {
+partition_key base_handler::make_object_pk(const sstring& bucket, const sstring& object) {
+    return make_bucket_shard_pk(bucket, bucket_shard(object, default_bucket_shards));
+}
+
+clustering_key base_handler::make_object_ck(const sstring& object, std::optional<int64_t> version) {
     std::vector<bytes> raw_ck;
     raw_ck.push_back(to_bytes(object));
     if (version) {

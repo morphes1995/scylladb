@@ -24,6 +24,10 @@ using row_mutation_handler = seastar::noncopyable_function<void(
 public:
     base_handler(service::storage_proxy& proxy): _proxy(proxy){}
 
+    static partition_key make_bucket_shard_pk(const sstring& bucket, int32_t shard_id);
+    static partition_key make_object_pk(const sstring& bucket, const sstring& object);
+    static clustering_key make_object_ck(const sstring& object, std::optional<int64_t> version);
+
 protected:
     service::storage_proxy& _proxy;
     virtual future<s3_op_handle_result> operator()(s3_req_state&& req_state) = 0;
@@ -68,10 +72,6 @@ protected:
         s3_op_handle_result& res);
 
     schema_ptr get_object_metadata_schema() const;
-
-    partition_key make_object_pk(const sstring& bucket, const sstring& object) const;
-    clustering_key make_object_ck(const sstring& object, std::optional<int64_t> version) const;
-
 };
 
 }

@@ -5,7 +5,11 @@
 #include <seastar/net/dns.hh>
 #include "controller.hh"
 #include "db/config.hh"
+#include "gms/gossiper.hh"
+#include "keyspace_utils.hh"
+#include "service/migration_manager.hh"
 #include "service/qos/service_level_controller.hh"
+#include "service/storage_proxy.hh"
 #include "server.hh"
 
 using namespace seastar;
@@ -16,11 +20,15 @@ static logging::logger logger("s3_controller");
 
 controller::controller(
         sharded<service::storage_proxy>& proxy,
+        sharded<service::migration_manager>& mm,
+        sharded<gms::gossiper>& gossiper,
         sharded<qos::service_level_controller>& sl_controller,
         const db::config& config,
         seastar::scheduling_group sg)
     : protocol_server(sg)
     , _proxy(proxy)
+    , _mm(mm)
+    , _gossiper(gossiper)
     , _sl_controller(sl_controller)
     , _config(config)
 {
@@ -47,6 +55,9 @@ future<> controller::start_server() {
     attr.sched_group = _sched_group;
     return seastar::async(std::move(attr), [this] {
         _listen_addresses.clear();
+
+        // Create keyspace/tables used by S3 API if not exists. must execute on shard 0
+        s3::maybe_create_keyspace(_proxy, _proxy.local().data_dictionary(), _mm, _config, _gossiper).get();
 
         // Create an smp_service_group to be used for limiting the
         // concurrency when forwarding s3 request between shards - if necessary for LWT.

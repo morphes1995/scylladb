@@ -9,11 +9,16 @@
 #include "protocol_server.hh"
 
 namespace service {
+class migration_manager;
 class storage_proxy;
 }
 
 namespace db {
 class config;
+}
+
+namespace gms {
+class gossiper;
 }
 
 namespace qos {
@@ -28,6 +33,8 @@ class server;
 
 class controller : public protocol_server {
     sharded<service::storage_proxy>& _proxy;
+    sharded<service::migration_manager>& _mm;
+    sharded<gms::gossiper>& _gossiper;
     sharded<qos::service_level_controller>& _sl_controller;
     const db::config& _config;
     std::vector<socket_address> _listen_addresses;
@@ -37,6 +44,8 @@ class controller : public protocol_server {
 public:
     controller(
         sharded<service::storage_proxy>& proxy,
+        sharded<service::migration_manager>& mm,
+        sharded<gms::gossiper>& gossiper,
         sharded<qos::service_level_controller>& sl_controller,
         const db::config& config,
         seastar::scheduling_group sg);

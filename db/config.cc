@@ -1113,6 +1113,14 @@ db::config::config(std::shared_ptr<db::extensions> exts)
 
     , s3_http_port(this, "s3_http_port", value_status::Used, 0, "s3 API HTTP server port.")
     , s3_address(this, "s3_address", value_status::Used, "0.0.0.0", "s3 API HTTP server listen address.")
+    , s3_keyspace_replication_strategy_options(this, "s3_keyspace_replication_strategy", value_status::Used, {},
+        "Set the replication strategy for the s3 keyspace. The setting is used by the first node in the boot phase when the keyspace does not exist to create the keyspace for s3.\n"
+        "The replication strategy determines how many copies of the data are kept in a given data center. This setting impacts consistency, availability and request speed.\n"
+        "Two strategies are available: SimpleStrategy and NetworkTopologyStrategy.\n"
+        "\n"
+        "* class: (Default: SimpleStrategy). Set the replication strategy for s3 keyspace.\n"
+        "* 'replication_factor': N, (Default: 'replication_factor':1 or 3 depending on live nodes) IFF the class is SimpleStrategy, assign the same replication factor to the entire cluster.\n"
+        "* 'datacenter_name': N [,...], (Default: 'dc1:1') IFF the class is NetworkTopologyStrategy, assign replication factors to each data center in a comma separated list.")
 
     , blob_size_mb(this, "blob_size_mb", value_status::Used, 2048, "specify blob file max size in mb")
     , max_reserve_blobs(this, "max_reserve_blobs", value_status::Used, 4, "specify max blobs count pre-created for use")

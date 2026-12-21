@@ -7,13 +7,14 @@
 #include <vector>
 
 #include "base_handler.hh"
+#include "internal/objects_list.hh"
 
 namespace s3 {
 
 inline constexpr uint32_t default_max_keys = 1000;
 
 // Parsed S3 ListObjects (v1 or v2) request parameters together with the derived
-// clustering-key scan bounds used across all 1024 bucket-shard partitions.
+// clustering-key scan bounds passed to `s3::internal::list_objects`.
 struct list_objects_params {
     bool is_v2 = true;
     // `prefix`: limits returned keys (and CommonPrefixes) to those starting
@@ -59,23 +60,6 @@ struct list_objects_params {
     bool empty_range = false;
 };
 
-struct list_entry {
-    sstring key;
-    int64_t last_modified = 0;
-    int32_t size = 0;
-    sstring etag;
-    bool is_common_prefix = false;
-
-    bool operator<(const list_entry& other) const noexcept {
-        // An object name and a CommonPrefix can never share the same `key`,
-        // so comparing `key` alone defines a strict weak ordering and deduplicates equal CommonPrefixes in std::set.
-        return key < other.key;
-    }
-};
-
-class shard_entry_collector;
-using shard_result_ptr = foreign_ptr<std::unique_ptr<std::vector<list_entry>>>;
-
 class bucket_handler : public base_handler {
 public:
     explicit bucket_handler(service::storage_proxy& proxy) : base_handler(proxy) {}
@@ -84,31 +68,15 @@ public:
 
 private:
     future<s3_op_handle_result> handle_get_bucket_location(const sstring& bucket, std::unique_ptr<request> req);
-
     future<s3_op_handle_result> handle_list_objects(const sstring& bucket, std::unique_ptr<request> req, bool is_v2);
-    static future<shard_result_ptr> list_bucket_shards_on_core(
-        service::storage_proxy& local_proxy,
-        sstring bucket,
-        list_objects_params params,
-        size_t target_limit,
-        std::vector<int32_t> bs_list);
-    // scan a bucket shard in paged batches until either the range is exhausted or enough distinct entries are found
-    static future<> list_single_bucket_shard(
-            service::storage_proxy& local_proxy,
-            schema_ptr schema,
-            const sstring& bucket,
-            int32_t bucket_shard_id,
-            const list_objects_params& params,
-            size_t target_limit,
-            shard_entry_collector& collector);
     static std::variant<list_objects_params, s3_op_handle_result> parse_list_objects_params_common(const request& req, bool is_v2);
     static std::variant<list_objects_params, s3_op_handle_result> parse_list_objects_params_v1(const request& req);
     static std::variant<list_objects_params, s3_op_handle_result> parse_list_objects_params_v2(const request& req);
     static sstring build_list_objects_xml(
-        const sstring& bucket,
-        const list_objects_params& params,
-        const std::vector<list_entry>& entries,
-        bool is_truncated);
+            const sstring& bucket,
+            const list_objects_params& params,
+            const std::vector<internal::list_entry>& entries,
+            bool is_truncated);
 };
 
 } // namespace s3

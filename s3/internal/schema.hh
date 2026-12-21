@@ -23,7 +23,7 @@ namespace gms {
 class gossiper;
 }
 
-namespace s3 {
+namespace s3::internal {
 
 inline constexpr auto KEYSPACE_NAME = "s3";
 inline constexpr auto OBJECT_METADATA_TABLE = "object_metadata";
@@ -37,4 +37,4 @@ seastar::future<> maybe_create_keyspace(
         const db::config& cfg,
         seastar::sharded<gms::gossiper>& g);
 
-}
+} // namespace s3::internal

@@ -6,7 +6,7 @@
 #include "controller.hh"
 #include "db/config.hh"
 #include "gms/gossiper.hh"
-#include "keyspace_utils.hh"
+#include "s3/internal/schema.hh"
 #include "service/migration_manager.hh"
 #include "service/qos/service_level_controller.hh"
 #include "service/storage_proxy.hh"
@@ -57,7 +57,7 @@ future<> controller::start_server() {
         _listen_addresses.clear();
 
         // Create keyspace/tables used by S3 API if not exists. must execute on shard 0
-        s3::maybe_create_keyspace(_proxy, _proxy.local().data_dictionary(), _mm, _config, _gossiper).get();
+        s3::internal::maybe_create_keyspace(_proxy, _proxy.local().data_dictionary(), _mm, _config, _gossiper).get();
 
         // Create an smp_service_group to be used for limiting the
         // concurrency when forwarding s3 request between shards - if necessary for LWT.

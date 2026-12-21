@@ -1,10 +1,10 @@
 #include "object_handler.hh"
 #include "api_router.hh"
-#include "utils/hashers.hh"
+#include "data_dictionary/data_dictionary.hh"
+#include "s3/internal/object.hh"
+#include "types/types.hh"
 #include "utils.hh"
-#include "cql3/selection/selection.hh"
-#include "cql3/result_set.hh"
-#include "service/client_state.hh"
+#include "utils/hashers.hh"
 
 namespace s3{
 
@@ -67,34 +67,69 @@ void object_handler::apply_live_cell(
 
 
 future<s3_op_handle_result>
+object_handler::query_object_cells(
+    const sstring& bucket,
+    const sstring& object,
+    const std::vector<sstring>& column_names,
+    seastar::noncopyable_function<void(const std::string&, bytes_view, s3_op_handle_result&)> handle_cell) {
+    s3_op_handle_result res;
+    bool found = false;
+    try {
+        found = co_await internal::query_object(
+            _proxy,
+            bucket,
+            object,
+            column_names,
+            [&] (const std::vector<managed_bytes_opt>& row, const cql3::selection::selection& selection) {
+                for_each_present_cell(row, selection, [&] (const std::string& column_name, bytes_view c) {
+                    handle_cell(column_name, c, res);
+                });
+            });
+    } catch (...) {
+        res.status = reply::status_type::internal_server_error;
+        co_return res;
+    }
+
+    res.status = found ? reply::status_type::ok : reply::status_type::not_found;
+    co_return res;
+}
+
+future<s3_op_handle_result>
 object_handler::handle_object_put(sstring& bucket, sstring& object, std::unique_ptr<request> req) {
     int32_t size = req->content_length;
     auto payload = co_await read_and_hash_payload(*req->content_stream, size);
     auto payload_view = fragmented_temporary_buffer::view(payload.buffer);
     ologger.debug("object {} in bucket {}, md5 hash: {}, size {}", object, bucket, payload.md5sum, payload_view.size_bytes());
-    auto res = co_await mutate_object(
-        bucket,
-        object,
-        object_version_clock::now(),
-        [&] (const schema& s, deletable_row& row, api::timestamp_type now) {
-            apply_live_cell(s, row, bytes("size"), now, int32_type->decompose(size));
-            apply_live_cell(s, row, bytes("etag"), now, utf8_type->decompose(payload.md5sum));
-            apply_live_cell(s, row, bytes("payload"), now, payload_view);
-            apply_live_cell(s, row, bytes("inlined"), now, boolean_type->decompose(true));
-        });
 
-    if (res.status == reply::status_type::ok) {
-        res.header["Etag"] = std::move(payload.md5sum);
+    try {
+        co_await internal::mutate_object(
+            _proxy,
+            bucket,
+            object,
+            object_version_clock::now(),
+            [&] (const schema& s, deletable_row& row, api::timestamp_type now) {
+                apply_live_cell(s, row, bytes("size"), now, int32_type->decompose(size));
+                apply_live_cell(s, row, bytes("etag"), now, utf8_type->decompose(payload.md5sum));
+                apply_live_cell(s, row, bytes("payload"), now, payload_view);
+                apply_live_cell(s, row, bytes("inlined"), now, boolean_type->decompose(true));
+            });
+    } catch (...) {
+        s3_op_handle_result res;
+        res.status = reply::status_type::internal_server_error;
+        co_return res;
     }
+
+    s3_op_handle_result res;
+    res.status = reply::status_type::ok;
+    res.header["Etag"] = std::move(payload.md5sum);
     co_return res;
 }
 
 
 future<s3_op_handle_result>
 object_handler::handle_object_get(sstring& bucket, sstring& object, std::unique_ptr<request> req) {
-    return query_object(bucket, object, {}/*wildcard*/,
-                        [&bucket, &object, this] (const auto& row, const auto& selection, auto& res) {
-        for_each_present_cell(row, selection, [&] (const std::string& column_name, bytes_view c) {
+    return query_object_cells(bucket, object, {}/*wildcard*/,
+        [&bucket, &object, this] (const std::string& column_name, bytes_view c, s3_op_handle_result& res) {
             if (column_name == "payload") {
                 sstring payload = sstring(to_sstring_view(c));
                 ologger.debug("object {} in bucket {}, payload: {}", object, bucket, payload);
@@ -103,17 +138,14 @@ object_handler::handle_object_get(sstring& bucket, sstring& object, std::unique_
                 populate_common_headers(bucket, object, column_name, c, res);
             }
         });
-    } /* handle_row */);
 }
 
 future<s3_op_handle_result>
 object_handler::handle_object_head(sstring& bucket, sstring& object, std::unique_ptr<request> req) {
-    return query_object(bucket, object, {"size", "etag", "time"},
-                        [&bucket, &object, this] (const auto& row, const auto& selection, auto& res) {
-        for_each_present_cell(row, selection, [&] (const std::string& column_name, bytes_view c) {
+    return query_object_cells(bucket, object, {"size", "etag", "time"},
+        [&bucket, &object, this] (const std::string& column_name, bytes_view c, s3_op_handle_result& res) {
             populate_common_headers(bucket, object, column_name, c, res);
         });
-    });
 }
 
 }

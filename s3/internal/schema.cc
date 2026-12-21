@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
-#include "s3/keyspace_utils.hh"
+#include "s3/internal/schema.hh"
 
 #include <map>
 #include <vector>
@@ -25,9 +25,9 @@
 
 using namespace seastar;
 
-namespace s3 {
+namespace s3::internal {
 
-static logging::logger ks_logger("s3_keyspace_utils");
+static logging::logger ks_logger("s3_schema");
 
 schema_ptr object_metadata_schema() {
     static thread_local auto schema = [] {
@@ -61,8 +61,8 @@ static future<> create_keyspace_if_not_exists_impl(
     if (!keyspace_replication_strategy_options.contains("class")) {
         keyspace_replication_strategy_options["class"] = "SimpleStrategy";
         keyspace_replication_strategy_options["replication_factor"] = fmt::format("{}", default_replication_factor);
-        if(default_replication_factor < 3){
-            ks_logger.warn("Creating keyspace for s3 with unsafe replication factor {}.",default_replication_factor);
+        if (default_replication_factor < 3) {
+            ks_logger.warn("Creating keyspace for s3 with unsafe replication factor {}.", default_replication_factor);
         }
     }
 
@@ -70,7 +70,7 @@ static future<> create_keyspace_if_not_exists_impl(
 
     while (true) {
         if (db.has_keyspace(KEYSPACE_NAME) && db.has_schema(KEYSPACE_NAME, OBJECT_METADATA_TABLE)) {
-            ks_logger.info("S3 schema is already created ");
+            ks_logger.info("S3 schema is already created");
             co_return;
         }
 
@@ -114,7 +114,7 @@ static future<> create_keyspace_if_not_exists_impl(
             co_return co_await mml.announce(
                     std::move(mutations),
                     std::move(group0_guard),
-                    "s3 keyspace-utils: create default keyspace and object_metadata table for s3");
+                    "s3 schema: create default keyspace and object_metadata table for s3");
         } catch (service::group0_concurrent_modification&) {
             // Another Group 0 operation was committed by the Raft leader ahead of us
             // after we acquired group0_guard. During local apply(), our prev_state_id
@@ -143,4 +143,4 @@ future<> maybe_create_keyspace(
     return create_keyspace_if_not_exists_impl(proxy, db, mm, config, default_replication_factor);
 }
 
-}
+} // namespace s3::internal

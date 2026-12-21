@@ -5,7 +5,10 @@ target_sources(s3
     base_handler.cc
     bucket_handler.cc
     controller.cc
-    keyspace_utils.cc
+    internal/common.cc
+    internal/object.cc
+    internal/objects_list.cc
+    internal/schema.cc
     object_handler.cc
     server.cc
     utils.cc

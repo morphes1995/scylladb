@@ -92,21 +92,27 @@ static bool parse_create_bucket_configuration_xml(sstring& body, sstring& region
     return true;
 }
 
+bool bucket_handler::needs_bucket_check(const s3_req_state& req_state) const noexcept {
+    if (req_state.op == OP_PUT && req_state.req->query_parameters.empty()){
+        // when CreateBucket no need to check bucket
+        return false;
+    }
+
+    return true;
+}
+
 future<s3_op_handle_result>
-bucket_handler::operator()(s3_req_state&& req_state) {
-    switch (op_from_method(req_state.method.c_str())) {
+bucket_handler::do_handle(s3_req_state& req_state) {
+    switch (req_state.op) {
         case OP_PUT:
-            co_return co_await handle_create_bucket(req_state.bucket, std::move(req_state.req));
+            co_return co_await handle_create_bucket(req_state);
         case OP_HEAD:
-            co_return co_await handle_head_bucket(req_state.bucket, std::move(req_state.req));
+            co_return co_await handle_head_bucket(req_state);
         case OP_GET: {
             const auto& qparams = req_state.req->query_parameters;
             if (qparams.contains("location")) {
-                co_return co_await handle_get_bucket_location(req_state.bucket, std::move(req_state.req));
+                co_return co_await handle_get_bucket_location(req_state);
             } else if (qparams.contains("policy") || qparams.contains("cors") || qparams.contains("acl")) {
-                if (auto err = co_await get_bucket_info(req_state.bucket)) {
-                    co_return std::move(*err);
-                }
                 // todo currently unsupported
                 s3_op_handle_result res;
                 res.status = reply::status_type::ok;
@@ -114,10 +120,10 @@ bucket_handler::operator()(s3_req_state&& req_state) {
             }
             if (qparams.contains("list-type")) {
                 // handle list objects v2
-                co_return co_await handle_list_objects(req_state.bucket, std::move(req_state.req), true);
+                co_return co_await handle_list_objects(req_state, true);
             }
             // handle list objects v1
-            co_return co_await handle_list_objects(req_state.bucket, std::move(req_state.req), false);
+            co_return co_await handle_list_objects(req_state, false);
         }
         default:
             co_return make_error_result(
@@ -128,7 +134,9 @@ bucket_handler::operator()(s3_req_state&& req_state) {
 }
 
 future<s3_op_handle_result>
-bucket_handler::handle_create_bucket(const sstring& bucket, std::unique_ptr<request> req) {
+bucket_handler::handle_create_bucket(const s3_req_state& req_state) {
+    const sstring& bucket = req_state.bucket;
+    const request& req = *req_state.req;
     blogger.debug("handle create bucket[{}]", bucket);
     if (!validate_bucket_name(bucket)) {
         co_return make_error_result(
@@ -138,8 +146,8 @@ bucket_handler::handle_create_bucket(const sstring& bucket, std::unique_ptr<requ
     }
 
     sstring region(default_bucket_region);
-    if (req->content_stream) {
-        sstring body = co_await seastar::util::read_entire_stream_contiguous(*req->content_stream);
+    if (req.content_stream) {
+        sstring body = co_await seastar::util::read_entire_stream_contiguous(*req.content_stream);
         if (!parse_create_bucket_configuration_xml(body, region)) {
             co_return make_error_result(
                 reply::status_type::bad_request,
@@ -150,8 +158,11 @@ bucket_handler::handle_create_bucket(const sstring& bucket, std::unique_ptr<requ
 
     internal::create_bucket_result create_res;
     try {
+        const sstring& owner = req_state.auth.caller_id.empty()
+                ? sstring(default_bucket_owner)
+                : req_state.auth.caller_id;
         create_res = co_await internal::create_bucket(
-            _proxy, bucket, sstring(default_bucket_owner), region, internal::default_bucket_shards, _ssg);
+            _proxy, bucket, owner, region, internal::default_bucket_shards, _ssg);
     }catch (...) {
         blogger.error("create bucket[{}] failed: {}", bucket, std::current_exception());
         co_return make_error_result(
@@ -187,46 +198,36 @@ bucket_handler::handle_create_bucket(const sstring& bucket, std::unique_ptr<requ
 }
 
 future<s3_op_handle_result>
-bucket_handler::handle_head_bucket(const sstring& bucket, std::unique_ptr<request> req) {
-    blogger.debug("handle head bucket[{}]", bucket);
-    internal::bucket_info info;
-    if (auto err = co_await get_bucket_info(bucket, &info)) {
-        co_return std::move(*err);
-    }
+bucket_handler::handle_head_bucket(const s3_req_state& req_state) {
+    blogger.debug("handle head bucket[{}]", req_state.bucket);
     s3_op_handle_result res;
     res.status = reply::status_type::ok;
-    res.header["x-amz-bucket-region"] = info.region;
+    res.header["x-amz-bucket-region"] = req_state.bucket_info->region;
     co_return res;
 }
 
 future<s3_op_handle_result>
-bucket_handler::handle_get_bucket_location(const sstring& bucket, std::unique_ptr<request> req) {
-    blogger.debug("handle get bucket[{}] location request", bucket);
-    internal::bucket_info info;
-    if (auto err = co_await get_bucket_info(bucket, &info)) {
-        co_return std::move(*err);
-    }
+bucket_handler::handle_get_bucket_location(const s3_req_state& req_state) {
+    blogger.debug("handle get bucket[{}] location request", req_state.bucket);
     s3_op_handle_result res;
     res.status = reply::status_type::ok;
     res.mime_type = mime_type_xml;
-    res.resp_body = build_bucket_location_xml(info.region);
+    res.resp_body = build_bucket_location_xml(req_state.bucket_info->region);
     co_return res;
 }
 
 future<s3_op_handle_result>
-bucket_handler::handle_list_objects(const sstring& bucket, std::unique_ptr<request> req, bool is_v2) {
+bucket_handler::handle_list_objects(const s3_req_state& req_state, bool is_v2) {
+    const sstring& bucket = req_state.bucket;
     const char* op_name = is_v2 ? "list_objects_v2" : "list_objects_v1";
-    auto parsed = is_v2 ? parse_list_objects_params_v2(*req) : parse_list_objects_params_v1(*req);
+    auto parsed = is_v2 ? parse_list_objects_params_v2(*req_state.req) : parse_list_objects_params_v1(*req_state.req);
     if (auto* res = std::get_if<s3_op_handle_result>(&parsed)) {
         blogger.debug("{} bucket[{}] param parse result: status={}", op_name, bucket, res->status);
         co_return std::move(*res);
     }
     const auto& params = std::get<list_objects_params>(parsed);
 
-    internal::bucket_info info;
-    if (auto err = co_await get_bucket_info(bucket, &info)) {
-        co_return std::move(*err);
-    }
+    const int32_t shard_count = req_state.bucket_info->shard_count;
 
     blogger.debug("{} bucket[{}]: prefix='{}', delimiter='{}', max_keys={}, "
             "lower='{}' ({}), upper='{}', has_token={}, empty_range={}",
@@ -246,7 +247,7 @@ bucket_handler::handle_list_objects(const sstring& bucket, std::unique_ptr<reque
 
     internal::list_objects_query db_query{
         .bucket = bucket,
-        .shard_count = info.shard_count,
+        .shard_count = shard_count,
         .prefix = params.prefix,
         .delimiter = params.delimiter,
         .lower_key = params.lower_key,

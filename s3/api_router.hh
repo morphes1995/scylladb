@@ -1,14 +1,17 @@
 #pragma once
 
+#include <chrono>
 #include <optional>
 #include <seastar/core/smp.hh>
 #include <seastar/http/httpd.hh>
 #include <string_view>
 #include "log.hh"
+#include "s3/internal/bucket.hh"
 #include "s3_op_handle_result.hh"
 #include "seastar/core/sstring.hh"
 #include "service/qos/service_level_controller.hh"
 #include "service/storage_proxy.hh"
+#include "utils.hh"
 
 using namespace httpd;
 using request = http::request;
@@ -16,11 +19,22 @@ using reply = http::reply;
 
 namespace s3{
 
+struct s3_auth_context {
+    sstring caller_id = "default";
+    bool authenticated = false;
+};
+
 struct s3_req_state{
     std::unique_ptr<request> req;
     sstring method;
+    http_op op = OP_UNKNOWN;
     sstring bucket;
     sstring object;
+
+    // Populated by pre_handle() and consumed by do_handle() / post_handle().
+    s3_auth_context auth;
+    std::optional<internal::bucket_info> bucket_info;
+    std::chrono::steady_clock::time_point start_time = std::chrono::steady_clock::now();
 };
 
 class s3_api_router : public handler_base {

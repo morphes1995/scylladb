@@ -10,18 +10,34 @@ namespace s3{
 
 static logging::logger ologger("s3_object_handler");
 
+future<std::optional<s3_op_handle_result>>
+object_handler::pre_handle(s3_req_state& req_state) {
+    if (auto err = co_await base_handler::pre_handle(req_state)) {
+        co_return err;
+    }
+    // S3 object keys are limited to 1024 UTF-8 bytes.
+    if (req_state.object.size() > 1024) {
+        co_return make_error_result(
+            reply::status_type::bad_request,
+            "KeyTooLongError",
+            "Your key is too long.");
+    }
+    co_return std::nullopt;
+}
+
 future<s3_op_handle_result>
-object_handler::operator()(s3_req_state&& req_state){
-    switch (op_from_method(req_state.method.c_str())){
+object_handler::do_handle(s3_req_state& req_state) {
+    switch (req_state.op) {
         case OP_PUT:
-            co_return co_await handle_object_put(req_state.bucket, req_state.object, std::move(req_state.req));
+            co_return co_await handle_object_put(req_state);
         case OP_HEAD:
-            co_return co_await handle_object_head(req_state.bucket, req_state.object, std::move(req_state.req));
+            co_return co_await handle_object_head(req_state);
         case OP_GET:
             if (req_state.req->query_parameters.contains("acl")){
+                // todo
                 ologger.debug("get acl of object {} in bucket {}, ", req_state.object, req_state.bucket);
             }else{
-                co_return co_await handle_object_get(req_state.bucket, req_state.object, std::move(req_state.req));
+                co_return co_await handle_object_get(req_state);
             }
             break;
         default:
@@ -106,14 +122,14 @@ object_handler::query_object_cells(
 }
 
 future<s3_op_handle_result>
-object_handler::handle_object_put(sstring& bucket, sstring& object, std::unique_ptr<request> req) {
-    internal::bucket_info info;
-    if (auto err = co_await get_bucket_info(bucket, &info)) {
-        co_return std::move(*err);
-    }
+object_handler::handle_object_put(s3_req_state& req_state) {
+    const sstring& bucket = req_state.bucket;
+    const sstring& object = req_state.object;
+    const int32_t shard_count = req_state.bucket_info->shard_count;
+    request& req = *req_state.req;
 
-    int32_t size = req->content_length;
-    auto payload = co_await read_and_hash_payload(*req->content_stream, size);
+    int32_t size = req.content_length;
+    auto payload = co_await read_and_hash_payload(*req.content_stream, size);
     auto payload_view = fragmented_temporary_buffer::view(payload.buffer);
     ologger.debug("object {} in bucket {}, md5 hash: {}, size {}", object, bucket, payload.md5sum, payload_view.size_bytes());
 
@@ -122,7 +138,7 @@ object_handler::handle_object_put(sstring& bucket, sstring& object, std::unique_
             _proxy,
             bucket,
             object,
-            info.shard_count,
+            shard_count,
             object_version_clock::now(),
             [&] (const schema& s, deletable_row& row, api::timestamp_type now) {
                 apply_live_cell(s, row, bytes("size"), now, int32_type->decompose(size));
@@ -146,13 +162,12 @@ object_handler::handle_object_put(sstring& bucket, sstring& object, std::unique_
 
 
 future<s3_op_handle_result>
-object_handler::handle_object_get(sstring& bucket, sstring& object, std::unique_ptr<request> req) {
-    internal::bucket_info info;
-    if (auto err = co_await get_bucket_info(bucket, &info)) {
-        co_return std::move(*err);
-    }
+object_handler::handle_object_get(const s3_req_state& req_state) {
+    const sstring& bucket = req_state.bucket;
+    const sstring& object = req_state.object;
+    const int32_t shard_count = req_state.bucket_info->shard_count;
 
-    co_return co_await query_object_cells(bucket, object, info.shard_count, {}/*wildcard*/,
+    co_return co_await query_object_cells(bucket, object, shard_count, {}/*wildcard*/,
         [&bucket, &object, this] (const std::string& column_name, bytes_view c, s3_op_handle_result& res) {
             if (column_name == "payload") {
                 sstring payload = sstring(to_sstring_view(c));
@@ -165,13 +180,12 @@ object_handler::handle_object_get(sstring& bucket, sstring& object, std::unique_
 }
 
 future<s3_op_handle_result>
-object_handler::handle_object_head(sstring& bucket, sstring& object, std::unique_ptr<request> req) {
-    internal::bucket_info info;
-    if (auto err = co_await get_bucket_info(bucket, &info)) {
-        co_return std::move(*err);
-    }
+object_handler::handle_object_head(const s3_req_state& req_state) {
+    const sstring& bucket = req_state.bucket;
+    const sstring& object = req_state.object;
+    const int32_t shard_count = req_state.bucket_info->shard_count;
 
-    co_return co_await query_object_cells(bucket, object, info.shard_count, {"size", "etag", "time"},
+    co_return co_await query_object_cells(bucket, object, shard_count, {"size", "etag", "time"},
         [&bucket, &object, this] (const std::string& column_name, bytes_view c, s3_op_handle_result& res) {
             populate_common_headers(bucket, object, column_name, c, res);
         });

@@ -68,13 +68,15 @@ public:
             std::optional<seastar::smp_service_group> ssg = std::nullopt)
         : base_handler(proxy, ssg) {}
 
-    future<s3_op_handle_result> operator()(s3_req_state&& req_state) override;
+protected:
+    bool needs_bucket_check(const s3_req_state& req_state) const noexcept override;
+    future<s3_op_handle_result> do_handle(s3_req_state& req_state) override;
 
 private:
-    future<s3_op_handle_result> handle_create_bucket(const sstring& bucket, std::unique_ptr<request> req);
-    future<s3_op_handle_result> handle_head_bucket(const sstring& bucket, std::unique_ptr<request> req);
-    future<s3_op_handle_result> handle_get_bucket_location(const sstring& bucket, std::unique_ptr<request> req);
-    future<s3_op_handle_result> handle_list_objects(const sstring& bucket, std::unique_ptr<request> req, bool is_v2);
+    future<s3_op_handle_result> handle_create_bucket(const s3_req_state& req_state);
+    future<s3_op_handle_result> handle_head_bucket(const s3_req_state& req_state);
+    future<s3_op_handle_result> handle_get_bucket_location(const s3_req_state& req_state);
+    future<s3_op_handle_result> handle_list_objects(const s3_req_state& req_state, bool is_v2);
     static std::variant<list_objects_params, s3_op_handle_result> parse_list_objects_params_common(const request& req, bool is_v2);
     static std::variant<list_objects_params, s3_op_handle_result> parse_list_objects_params_v1(const request& req);
     static std::variant<list_objects_params, s3_op_handle_result> parse_list_objects_params_v2(const request& req);

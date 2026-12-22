@@ -23,12 +23,15 @@ public:
             service::storage_proxy& proxy,
             std::optional<seastar::smp_service_group> ssg = std::nullopt)
         : base_handler(proxy, ssg) {}
-    future<s3_op_handle_result> operator()(s3_req_state&& req_state) override;
+
+protected:
+    future<std::optional<s3_op_handle_result>> pre_handle(s3_req_state& req_state) override;
+    future<s3_op_handle_result> do_handle(s3_req_state& req_state) override;
 
 private:
-    future<s3_op_handle_result> handle_object_put(sstring& bucket, sstring& object, std::unique_ptr<request> req);
-    future<s3_op_handle_result> handle_object_get(sstring& bucket, sstring& object, std::unique_ptr<request> req);
-    future<s3_op_handle_result> handle_object_head(sstring& bucket, sstring& object, std::unique_ptr<request> req);
+    future<s3_op_handle_result> handle_object_put(s3_req_state& req_state);
+    future<s3_op_handle_result> handle_object_get(const s3_req_state& req_state);
+    future<s3_op_handle_result> handle_object_head(const s3_req_state& req_state);
 
     future<s3_op_handle_result> query_object_cells(
         const sstring& bucket,

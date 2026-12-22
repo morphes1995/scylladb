@@ -1,5 +1,6 @@
 #include "base_handler.hh"
 
+#include <chrono>
 #include <exception>
 #include <seastar/core/coroutine.hh>
 
@@ -10,6 +11,72 @@
 namespace s3 {
 
 static logging::logger base_logger("s3_base_handler");
+
+future<s3_op_handle_result>
+base_handler::operator()(s3_req_state&& req_state) {
+    s3_op_handle_result res;
+    try {
+        if (auto pre_err = co_await pre_handle(req_state)) {
+            res = std::move(*pre_err);
+        } else {
+            res = co_await do_handle(req_state);
+        }
+    } catch (...) {
+        base_logger.error("unhandled exception handling method={}, bucket={}, object={}: {}",
+                req_state.method, req_state.bucket, req_state.object, std::current_exception());
+        res = make_error_result(
+            reply::status_type::internal_server_error,
+            "InternalError",
+            "Internal server error.");
+    }
+    co_await post_handle(req_state, res);
+    co_return res;
+}
+
+future<std::optional<s3_op_handle_result>>
+base_handler::pre_handle(s3_req_state& req_state) {
+    if (auto auth_err = co_await authenticate(req_state)) {
+        co_return auth_err;
+    }
+
+    if (needs_bucket_check(req_state)) {
+        internal::bucket_info info;
+        if (auto bucket_err = co_await get_bucket_info(req_state.bucket, &info)) {
+            co_return bucket_err;
+        }
+        req_state.bucket_info = std::move(info);
+
+        if (auto acl_err = co_await check_bucket_acl(req_state)) {
+            co_return acl_err;
+        }
+    }
+
+    co_return std::nullopt;
+}
+
+future<>
+base_handler::post_handle(const s3_req_state& req_state, s3_op_handle_result& res) {
+    auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - req_state.start_time).count();
+    base_logger.debug("completed op={} bucket={} object={} status={} caller={} elapsed_us={}",
+            req_state.method, req_state.bucket, req_state.object, res.status,
+            req_state.auth.caller_id, elapsed_us);
+    co_return;
+}
+
+future<std::optional<s3_op_handle_result>>
+base_handler::authenticate(s3_req_state& req_state) {
+    // todo : implement  SigV4 / credential verification.
+    req_state.auth.caller_id = "default";
+    req_state.auth.authenticated = true;
+    co_return std::nullopt;
+}
+
+future<std::optional<s3_op_handle_result>>
+base_handler::check_bucket_acl(const s3_req_state& req_state) {
+    // todo: implement bucket ACL / policy evaluation.
+    co_return std::nullopt;
+}
 
 future<std::optional<s3_op_handle_result>>
 base_handler::get_bucket_info(const sstring& bucket, internal::bucket_info* info_out) {

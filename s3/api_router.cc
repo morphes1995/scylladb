@@ -30,6 +30,7 @@ s3_req_state
 s3_api_router::init_req_state(std::unique_ptr<request> req){
     s3_req_state state;
     state.method = req.get()->_method;
+    state.op = op_from_method(state.method.c_str());
     sstring req_url = req->parse_query_param();
     arlogger.debug("s3_api_router init req_state of  {} method {}", req_url, state.method);
     if (!req_url.empty() && req_url[0] == '/') {

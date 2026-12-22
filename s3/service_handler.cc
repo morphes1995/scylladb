@@ -14,9 +14,9 @@ namespace s3 {
 static logging::logger slogger("s3_service_handler");
 
 future<s3_op_handle_result>
-service_handler::operator()(s3_req_state&& req_state) {
-    if (op_from_method(req_state.method.c_str()) == OP_GET) {
-        co_return co_await handle_list_buckets(std::move(req_state.req));
+service_handler::do_handle(s3_req_state& req_state) {
+    if (req_state.op == OP_GET) {
+        co_return co_await handle_list_buckets(req_state);
     }
     s3_op_handle_result res;
     res.status = reply::status_type::ok;
@@ -24,8 +24,8 @@ service_handler::operator()(s3_req_state&& req_state) {
 }
 
 future<s3_op_handle_result>
-service_handler::handle_list_buckets(std::unique_ptr<request> req) {
-    slogger.debug("handle list buckets request");
+service_handler::handle_list_buckets(const s3_req_state& req_state) {
+    slogger.debug("handle list buckets request caller={}", req_state.auth.caller_id);
 
     std::vector<internal::bucket_info> buckets;
     try {

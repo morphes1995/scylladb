@@ -23,14 +23,29 @@ public:
             std::optional<seastar::smp_service_group> ssg = std::nullopt)
         : _proxy(proxy)
         , _ssg(ssg) {}
+    virtual ~base_handler() = default;
+
+    // Fixed execution pipeline: pre_handle -> do_handle -> post_handle.
+    future<s3_op_handle_result> operator()(s3_req_state&& req_state);
 
 protected:
     service::storage_proxy& _proxy;
     std::optional<seastar::smp_service_group> _ssg;
-    virtual future<s3_op_handle_result> operator()(s3_req_state&& req_state) = 0;
 
-    // Verifies the bucket exists and is active. Returns std::nullopt on success or an error response otherwise.
-    // populating `info_out` if non-null
+    // Pre-execution callback: auth, bucket existence, ACL/policy checks.
+    virtual future<std::optional<s3_op_handle_result>> pre_handle(s3_req_state& req_state);
+    // Core request dispatch implemented by concrete handlers.
+    virtual future<s3_op_handle_result> do_handle(s3_req_state& req_state) = 0;
+    // Post-execution callback: always runs after pre_handle/do_handle
+    virtual future<> post_handle(const s3_req_state& req_state, s3_op_handle_result& res);
+
+    // Controls whether base_handler::pre_handle() loads req_state.bucket_info and checks bucket ACLs.
+    virtual bool needs_bucket_check(const s3_req_state& req_state) const noexcept { return true; }
+
+    future<std::optional<s3_op_handle_result>> authenticate(s3_req_state& req_state);
+    future<std::optional<s3_op_handle_result>> check_bucket_acl(const s3_req_state& req_state);
+    // Verifies the bucket exists and is active. Returns std::nullopt on success or an error response otherwise,
+    // populating `info_out` if non-null.
     future<std::optional<s3_op_handle_result>> get_bucket_info(
         const sstring& bucket,
         internal::bucket_info* info_out = nullptr);

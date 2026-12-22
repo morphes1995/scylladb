@@ -84,9 +84,8 @@ void object_handler::apply_live_cell(
 
 future<s3_op_handle_result>
 object_handler::query_object_cells(
-    const sstring& bucket,
+    const internal::bucket_info& bucket_info,
     const sstring& object,
-    int32_t shard_count,
     const std::vector<sstring>& column_names,
     seastar::noncopyable_function<void(const std::string&, bytes_view, s3_op_handle_result&)> handle_cell) {
     s3_op_handle_result res;
@@ -94,9 +93,9 @@ object_handler::query_object_cells(
     try {
         found = co_await internal::query_object(
             _proxy,
-            bucket,
+            bucket_info.id,
             object,
-            shard_count,
+            bucket_info.shard_count,
             column_names,
             [&] (const std::vector<managed_bytes_opt>& row, const cql3::selection::selection& selection) {
                 for_each_present_cell(row, selection, [&] (const std::string& column_name, bytes_view c) {
@@ -114,7 +113,7 @@ object_handler::query_object_cells(
         co_return make_error_result(
             reply::status_type::not_found,
             "NoSuchKey",
-            ::format("The specified key (bucket:{} object:{}) does not exist.", bucket, object));
+            ::format("The specified key (bucket:{} object:{}) does not exist.", bucket_info.name, object));
     }
 
     res.status = reply::status_type::ok;
@@ -123,22 +122,23 @@ object_handler::query_object_cells(
 
 future<s3_op_handle_result>
 object_handler::handle_object_put(s3_req_state& req_state) {
+    const internal::bucket_info& bucket_info = *req_state.bucket_info;
     const sstring& bucket = req_state.bucket;
     const sstring& object = req_state.object;
-    const int32_t shard_count = req_state.bucket_info->shard_count;
     request& req = *req_state.req;
 
     int32_t size = req.content_length;
     auto payload = co_await read_and_hash_payload(*req.content_stream, size);
     auto payload_view = fragmented_temporary_buffer::view(payload.buffer);
-    ologger.debug("object {} in bucket {}, md5 hash: {}, size {}", object, bucket, payload.md5sum, payload_view.size_bytes());
+    ologger.debug("object {} in bucket {} ({}), md5 hash: {}, size {}",
+            object, bucket, bucket_info.id, payload.md5sum, payload_view.size_bytes());
 
     try {
         co_await internal::mutate_object(
             _proxy,
-            bucket,
+            bucket_info.id,
             object,
-            shard_count,
+            bucket_info.shard_count,
             object_version_clock::now(),
             [&] (const schema& s, deletable_row& row, api::timestamp_type now) {
                 apply_live_cell(s, row, bytes("size"), now, int32_type->decompose(size));
@@ -165,9 +165,8 @@ future<s3_op_handle_result>
 object_handler::handle_object_get(const s3_req_state& req_state) {
     const sstring& bucket = req_state.bucket;
     const sstring& object = req_state.object;
-    const int32_t shard_count = req_state.bucket_info->shard_count;
 
-    co_return co_await query_object_cells(bucket, object, shard_count, {}/*wildcard*/,
+    co_return co_await query_object_cells(*req_state.bucket_info, object, {}/*wildcard*/,
         [&bucket, &object, this] (const std::string& column_name, bytes_view c, s3_op_handle_result& res) {
             if (column_name == "payload") {
                 sstring payload = sstring(to_sstring_view(c));
@@ -183,9 +182,8 @@ future<s3_op_handle_result>
 object_handler::handle_object_head(const s3_req_state& req_state) {
     const sstring& bucket = req_state.bucket;
     const sstring& object = req_state.object;
-    const int32_t shard_count = req_state.bucket_info->shard_count;
 
-    co_return co_await query_object_cells(bucket, object, shard_count, {"size", "etag", "time"},
+    co_return co_await query_object_cells(*req_state.bucket_info, object, {"size", "etag", "time"},
         [&bucket, &object, this] (const std::string& column_name, bytes_view c, s3_op_handle_result& res) {
             populate_common_headers(bucket, object, column_name, c, res);
         });

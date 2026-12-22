@@ -31,6 +31,7 @@ struct list_entry {
 
 struct list_objects_query {
     seastar::sstring bucket;
+    utils::UUID bucket_id;
     int32_t shard_count;
     seastar::sstring prefix;
     seastar::sstring delimiter;

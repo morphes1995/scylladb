@@ -33,7 +33,7 @@ schema_ptr object_metadata_schema() {
     static thread_local auto schema = [] {
         auto id = generate_legacy_id(KEYSPACE_NAME, OBJECT_METADATA_TABLE);
         schema_builder builder(KEYSPACE_NAME, OBJECT_METADATA_TABLE, std::make_optional(id));
-        builder.with_column("bucket", utf8_type, column_kind::partition_key);
+        builder.with_column("bucket_id", uuid_type, column_kind::partition_key);
         builder.with_column("shard", int32_type, column_kind::partition_key);
         builder.with_column("object", utf8_type, column_kind::clustering_key);
         builder.with_column("time", reversed_type_impl::get_instance(long_type), column_kind::clustering_key);
@@ -55,6 +55,7 @@ schema_ptr bucket_metadata_schema() {
         auto id = generate_legacy_id(KEYSPACE_NAME, BUCKET_METADATA_TABLE);
         schema_builder builder(KEYSPACE_NAME, BUCKET_METADATA_TABLE, std::make_optional(id));
         builder.with_column("bucket", utf8_type, column_kind::partition_key);
+        builder.with_column("bucket_id", uuid_type);
         builder.with_column("creation_time", long_type);
         builder.with_column("owner", utf8_type);
         builder.with_column("region", utf8_type);

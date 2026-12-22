@@ -58,6 +58,8 @@ static bucket_info parse_bucket_row(
             cell->with_linearized([&] (bytes_view c) {
                 if (col_name == "bucket") {
                     info.name = value_cast<sstring>(utf8_type->deserialize(c));
+                } else if (col_name == "bucket_id") {
+                    info.id = value_cast<utils::UUID>(uuid_type->deserialize(c));
                 } else if (col_name == "creation_time") {
                     info.creation_time = value_cast<int64_t>(long_type->deserialize(c));
                 } else if (col_name == "owner") {
@@ -244,6 +246,7 @@ public:
         mutation m(_schema, _pk);
         auto& row = m.partition().clustered_row(*_schema, clustering_key::make_empty());
         row.apply(row_marker(ts));
+        apply_cell(row, "bucket_id", ts, uuid_type->decompose(_target.id));
         apply_cell(row, "creation_time", ts, long_type->decompose(_target.creation_time));
         apply_cell(row, "owner", ts, utf8_type->decompose(_target.owner));
         apply_cell(row, "region", ts, utf8_type->decompose(_target.region));
@@ -261,6 +264,7 @@ public:
 static future<create_bucket_result> create_bucket_on_host_shard(
         service::storage_proxy& proxy,
         const sstring& bucket,
+        const utils::UUID& bucket_id,
         const sstring& owner,
         const sstring& region,
         int32_t shard_count,
@@ -285,6 +289,7 @@ static future<create_bucket_result> create_bucket_on_host_shard(
 
     bucket_info target{
         .name = bucket,
+        .id = bucket_id,
         .creation_time = creation_time,
         .owner = owner,
         .region = region,
@@ -313,7 +318,7 @@ static future<create_bucket_result> create_bucket_on_host_shard(
         cas_timeout);
 
     if (applied) {
-        blogger.debug("created bucket[{}] owner={} region={}", bucket, owner, region);
+        blogger.debug("created bucket[{}] id={} owner={} region={}", bucket, bucket_id, owner, region);
         co_return create_bucket_result{
             .status = create_bucket_status::created,
             .info = std::move(target),
@@ -350,16 +355,17 @@ future<create_bucket_result> create_bucket(
     partition_key pk = make_bucket_pk(bucket);
     dht::decorated_key dk = dht::decorate_key(*schema, pk);
     const unsigned target_shard = service::storage_proxy::cas_shard(*schema, dk.token());
+    const utils::UUID bucket_id = utils::make_random_uuid();
     const int64_t creation_time = object_version_clock::now();
 
     if (target_shard == this_shard_id()) {
         co_return co_await create_bucket_on_host_shard(
-            proxy, bucket, owner, region, shard_count, creation_time);
+            proxy, bucket, bucket_id, owner, region, shard_count, creation_time);
     }
 
-    auto invoke_fn = [bucket, owner, region, shard_count, creation_time] (service::storage_proxy& local_proxy) {
+    auto invoke_fn = [bucket, bucket_id, owner, region, shard_count, creation_time] (service::storage_proxy& local_proxy) {
         return create_bucket_on_host_shard(
-            local_proxy, bucket, owner, region, shard_count, creation_time);
+            local_proxy, bucket, bucket_id, owner, region, shard_count, creation_time);
     };
     if (ssg) {
         // ssg provide per-pair cross-shard concurrency limiting and isolation

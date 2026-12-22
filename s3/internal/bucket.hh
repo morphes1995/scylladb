@@ -9,6 +9,7 @@
 #include <seastar/core/sstring.hh>
 
 #include "s3/utils.hh"
+#include "utils/UUID.hh"
 
 namespace service {
 class storage_proxy;
@@ -24,10 +25,11 @@ enum class bucket_status : int16_t {
 inline constexpr int32_t default_bucket_shards = 1024;
 struct bucket_info {
     seastar::sstring name;
+    utils::UUID id;
     int64_t creation_time = 0;
     seastar::sstring owner;
     seastar::sstring region;
-    int32_t shard_count;
+    int32_t shard_count = default_bucket_shards;
     bucket_status status = bucket_status::active;
 };
 

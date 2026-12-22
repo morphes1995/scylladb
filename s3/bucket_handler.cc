@@ -247,6 +247,7 @@ bucket_handler::handle_list_objects(const s3_req_state& req_state, bool is_v2) {
 
     internal::list_objects_query db_query{
         .bucket = bucket,
+        .bucket_id = req_state.bucket_info->id,
         .shard_count = shard_count,
         .prefix = params.prefix,
         .delimiter = params.delimiter,

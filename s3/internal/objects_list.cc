@@ -104,7 +104,7 @@ static future<> list_single_bucket_shard(
     column_ids.push_back(size_col->id);
     column_ids.push_back(etag_col->id);
 
-    partition_key pk = make_bucket_shard_pk(query.bucket, bucket_shard_id);
+    partition_key pk = make_bucket_shard_pk(query.bucket_id, bucket_shard_id);
     dht::decorated_key dk = dht::decorate_key(*schema, pk);
 
     sstring cur_lower = query.lower_key;
@@ -334,7 +334,7 @@ future<list_objects_result> list_objects(
     const auto& sharder = erm->get_sharder(*schema);
     std::vector<std::vector<int32_t>> per_cpu_bucket_shards(smp::count);
     for (int32_t bs = 0; bs < shard_count; ++bs) {
-        partition_key pk = make_bucket_shard_pk(query.bucket, bs);
+        partition_key pk = make_bucket_shard_pk(query.bucket_id, bs);
         dht::decorated_key dk = dht::decorate_key(*schema, pk);
         unsigned cpu_shard = sharder.shard_for_reads(dk.token());
         per_cpu_bucket_shards[cpu_shard].push_back(bs);

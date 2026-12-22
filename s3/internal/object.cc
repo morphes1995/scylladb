@@ -29,7 +29,7 @@ static logging::logger logger("s3_object_internal");
 
 future<bool> query_object(
     service::storage_proxy& proxy,
-    const sstring& bucket,
+    const utils::UUID& bucket_id,
     const sstring& object,
     int32_t shard_count,
     const std::vector<sstring>& column_names,
@@ -38,7 +38,7 @@ future<bool> query_object(
     schema_ptr schema = get_object_metadata_schema(proxy);
 
     // 1. Assemble partition and clustering keys
-    partition_key pk = make_object_pk(bucket, object, shard_count);
+    partition_key pk = make_object_pk(bucket_id, object, shard_count);
     clustering_key ck = make_object_ck(object);
 
     dht::partition_range_vector partition_ranges{dht::partition_range(dht::decorate_key(*schema, pk))};
@@ -95,7 +95,7 @@ future<bool> query_object(
 
     auto result_set = builder.build();
     if (result_set->empty()) {
-        logger.debug("object {}/{} not found", bucket, object);
+        logger.debug("object {}/{} not found", bucket_id, object);
         co_return false;
     }
 
@@ -109,7 +109,7 @@ future<bool> query_object(
 
 future<> mutate_object(
     service::storage_proxy& proxy,
-    const sstring& bucket,
+    const utils::UUID& bucket_id,
     const sstring& object,
     int32_t shard_count,
     int64_t version,
@@ -117,7 +117,7 @@ future<> mutate_object(
 
     schema_ptr schema = get_object_metadata_schema(proxy);
 
-    partition_key pk = make_object_pk(bucket, object, shard_count);
+    partition_key pk = make_object_pk(bucket_id, object, shard_count);
     clustering_key ck = make_object_ck(object, version);
 
     mutation m(schema, std::move(pk));

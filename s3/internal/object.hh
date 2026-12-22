@@ -10,6 +10,7 @@
 #include "cql3/selection/selection.hh"
 #include "mutation/mutation_partition.hh"
 #include "timestamp.hh"
+#include "utils/UUID.hh"
 #include "utils/managed_bytes.hh"
 
 class schema;
@@ -34,7 +35,7 @@ using row_mutation_handler = seastar::noncopyable_function<void(
 // Queries the latest version row of an object. Returns false if the object does not exist.
 seastar::future<bool> query_object(
     service::storage_proxy& proxy,
-    const seastar::sstring& bucket,
+    const utils::UUID& bucket_id,
     const seastar::sstring& object,
     int32_t shard_count,
     const std::vector<seastar::sstring>& column_names, // Empty = wildcard (all columns)
@@ -43,7 +44,7 @@ seastar::future<bool> query_object(
 // Writes a new object metadata row at the specified version timestamp.
 seastar::future<> mutate_object(
     service::storage_proxy& proxy,
-    const seastar::sstring& bucket,
+    const utils::UUID& bucket_id,
     const seastar::sstring& object,
     int32_t shard_count,
     int64_t version,

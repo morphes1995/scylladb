@@ -50,6 +50,29 @@ schema_ptr object_metadata_schema() {
     return schema;
 }
 
+schema_ptr bucket_metadata_schema() {
+    static thread_local auto schema = [] {
+        auto id = generate_legacy_id(KEYSPACE_NAME, BUCKET_METADATA_TABLE);
+        schema_builder builder(KEYSPACE_NAME, BUCKET_METADATA_TABLE, std::make_optional(id));
+        builder.with_column("bucket", utf8_type, column_kind::partition_key);
+        builder.with_column("creation_time", long_type);
+        builder.with_column("owner", utf8_type);
+        builder.with_column("region", utf8_type);
+        builder.with_column("shard_count", int32_type);
+        builder.with_column("status", short_type);
+        builder.set_comment(BUCKET_META_TABLE_COMMENT);
+        builder.with_version(db::system_keyspace::generate_schema_version(id));
+        return builder.build();
+    }();
+    return schema;
+}
+
+static bool has_all_s3_schemas(data_dictionary::database db) {
+    return db.has_keyspace(KEYSPACE_NAME)
+            && db.has_schema(KEYSPACE_NAME, OBJECT_METADATA_TABLE)
+            && db.has_schema(KEYSPACE_NAME, BUCKET_METADATA_TABLE);
+}
+
 static future<> create_keyspace_if_not_exists_impl(
         seastar::sharded<service::storage_proxy>& proxy,
         data_dictionary::database db,
@@ -69,7 +92,7 @@ static future<> create_keyspace_if_not_exists_impl(
     auto& mml = mm.local();
 
     while (true) {
-        if (db.has_keyspace(KEYSPACE_NAME) && db.has_schema(KEYSPACE_NAME, OBJECT_METADATA_TABLE)) {
+        if (has_all_s3_schemas(db)) {
             ks_logger.info("S3 schema is already created");
             co_return;
         }
@@ -78,32 +101,41 @@ static future<> create_keyspace_if_not_exists_impl(
         auto ts = group0_guard.write_timestamp();
 
         // Re-check after the Group 0 read barrier in case a peer node already committed the schema in race.
-        if (db.has_keyspace(KEYSPACE_NAME) && db.has_schema(KEYSPACE_NAME, OBJECT_METADATA_TABLE)) {
+        if (has_all_s3_schemas(db)) {
             ks_logger.info("S3 schema is already created");
             co_return;
         }
 
-        auto tm = proxy.local().get_token_metadata_ptr();
-        cql3::statements::ks_prop_defs attrs;
-        attrs.add_property(cql3::statements::ks_prop_defs::KW_DURABLE_WRITES, "true");
-        std::map<sstring, sstring> replication_properties;
-        for (auto&& option : keyspace_replication_strategy_options) {
-            replication_properties.emplace(option.first, option.second);
-        }
-        attrs.add_property(cql3::statements::ks_prop_defs::KW_REPLICATION, replication_properties);
-        attrs.validate();
-
-        auto ksm = attrs.as_ks_metadata(KEYSPACE_NAME, *tm, proxy.local().features());
-
+        lw_shared_ptr<data_dictionary::keyspace_metadata> ksm;
         std::vector<mutation> mutations;
         if (!db.has_keyspace(KEYSPACE_NAME)) {
+            auto tm = proxy.local().get_token_metadata_ptr();
+            cql3::statements::ks_prop_defs attrs;
+            attrs.add_property(cql3::statements::ks_prop_defs::KW_DURABLE_WRITES, "true");
+            std::map<sstring, sstring> replication_properties;
+            for (auto&& option : keyspace_replication_strategy_options) {
+                replication_properties.emplace(option.first, option.second);
+            }
+            attrs.add_property(cql3::statements::ks_prop_defs::KW_REPLICATION, replication_properties);
+            // LWT (storage_proxy::cas) for s3.bucket_metadata requires tablets disabled.
+            attrs.add_property(cql3::statements::ks_prop_defs::KW_TABLETS, std::map<sstring, sstring>{{"enabled", "false"}});
+            attrs.validate();
+
+            ksm = attrs.as_ks_metadata(KEYSPACE_NAME, *tm, proxy.local().features());
             ks_logger.info("Create keyspace {} for s3.", KEYSPACE_NAME);
             mutations = service::prepare_new_keyspace_announcement(db.real_database(), ksm, ts);
+        } else {
+            ksm = db.find_keyspace(KEYSPACE_NAME).metadata();
         }
         if (!db.has_schema(KEYSPACE_NAME, OBJECT_METADATA_TABLE)) {
             ks_logger.info("Create table {}.{} for s3.", KEYSPACE_NAME, OBJECT_METADATA_TABLE);
             co_await service::prepare_new_column_family_announcement(
                     mutations, proxy.local(), *ksm, object_metadata_schema(), ts);
+        }
+        if (!db.has_schema(KEYSPACE_NAME, BUCKET_METADATA_TABLE)) {
+            ks_logger.info("Create table {}.{} for s3.", KEYSPACE_NAME, BUCKET_METADATA_TABLE);
+            co_await service::prepare_new_column_family_announcement(
+                    mutations, proxy.local(), *ksm, bucket_metadata_schema(), ts);
         }
 
         if (mutations.empty()) {
@@ -114,7 +146,7 @@ static future<> create_keyspace_if_not_exists_impl(
             co_return co_await mml.announce(
                     std::move(mutations),
                     std::move(group0_guard),
-                    "s3 schema: create default keyspace and object_metadata table for s3");
+                    "s3 schema: create default keyspace and metadata tables for s3");
         } catch (service::group0_concurrent_modification&) {
             // Another Group 0 operation was committed by the Raft leader ahead of us
             // after we acquired group0_guard. During local apply(), our prev_state_id

@@ -1,3 +1,5 @@
+find_package(rapidxml REQUIRED)
+
 add_library(s3 STATIC)
 target_sources(s3
   PRIVATE
@@ -5,12 +7,14 @@ target_sources(s3
     base_handler.cc
     bucket_handler.cc
     controller.cc
+    internal/bucket.cc
     internal/common.cc
     internal/object.cc
     internal/objects_list.cc
     internal/schema.cc
     object_handler.cc
     server.cc
+    service_handler.cc
     utils.cc
     ${cql_grammar_srcs})
 target_include_directories(s3
@@ -24,7 +28,8 @@ target_link_libraries(s3
   idl
   Seastar::seastar
   xxHash::xxhash
-  absl::headers)
+  absl::headers
+  rapidxml::rapidxml)
 
 check_headers(check-headers s3
   GLOB_RECURSE ${CMAKE_CURRENT_SOURCE_DIR}/*.hh)

@@ -17,6 +17,14 @@ schema_ptr get_object_metadata_schema(const service::storage_proxy& proxy) {
     return proxy.data_dictionary().find_schema(KEYSPACE_NAME, OBJECT_METADATA_TABLE);
 }
 
+schema_ptr get_bucket_metadata_schema(const service::storage_proxy& proxy) {
+    return proxy.data_dictionary().find_schema(KEYSPACE_NAME, BUCKET_METADATA_TABLE);
+}
+
+partition_key make_bucket_pk(const sstring& bucket) {
+    return partition_key::from_exploded(std::vector<bytes>{to_bytes(bucket)});
+}
+
 partition_key make_bucket_shard_pk(const sstring& bucket, int32_t shard_id) {
     std::vector<bytes> raw_pk;
     raw_pk.push_back(to_bytes(bucket));
@@ -24,8 +32,8 @@ partition_key make_bucket_shard_pk(const sstring& bucket, int32_t shard_id) {
     return partition_key::from_exploded(raw_pk);
 }
 
-partition_key make_object_pk(const sstring& bucket, const sstring& object) {
-    return make_bucket_shard_pk(bucket, bucket_shard(object, default_bucket_shards));
+partition_key make_object_pk(const sstring& bucket, const sstring& object, int32_t shard_count) {
+    return make_bucket_shard_pk(bucket, bucket_shard(object, shard_count));
 }
 
 clustering_key make_object_ck(const sstring& object, std::optional<int64_t> version) {

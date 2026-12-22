@@ -1,4 +1,5 @@
 #include "utils.hh"
+#include <cctype>
 #include <charconv>
 #include <cstdio>
 #include <cstring>
@@ -126,6 +127,70 @@ bool parse_uint32(std::string_view sv, uint32_t& out) {
         return false;
     }
     out = val;
+    return true;
+}
+
+std::string_view trim_ascii_whitespace(std::string_view sv) noexcept {
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
+        sv.remove_suffix(1);
+    }
+    return sv;
+}
+
+static bool is_ipv4_format(std::string_view sv) noexcept {
+    int parts = 0;
+    size_t pos = 0;
+    while (pos <= sv.size()) {
+        auto dot = sv.find('.', pos);
+        auto seg = (dot == std::string_view::npos) ? sv.substr(pos) : sv.substr(pos, dot - pos);
+        if (seg.empty() || seg.size() > 3) {
+            return false;
+        }
+        uint32_t val = 0;
+        for (char c : seg) {
+            if (c < '0' || c > '9') {
+                return false;
+            }
+            val = val * 10 + static_cast<uint32_t>(c - '0');
+        }
+        if (val > 255) {
+            return false;
+        }
+        ++parts;
+        if (dot == std::string_view::npos) {
+            break;
+        }
+        pos = dot + 1;
+    }
+    return parts == 4;
+}
+
+bool validate_bucket_name(std::string_view bucket) noexcept {
+    if (bucket.size() < 3 || bucket.size() > 63) {
+        return false;
+    }
+    auto is_lower_alnum = [] (char c) noexcept {
+        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+    };
+    if (!is_lower_alnum(bucket.front()) || !is_lower_alnum(bucket.back())) {
+        return false;
+    }
+    char prev = '\0';
+    for (char c : bucket) {
+        if (!is_lower_alnum(c) && c != '-' && c != '.') {
+            return false;
+        }
+        if (c == '.' && prev == '.') {
+            return false;
+        }
+        prev = c;
+    }
+    if (is_ipv4_format(bucket)) {
+        return false;
+    }
     return true;
 }
 

@@ -67,7 +67,7 @@ future<> controller::start_server() {
 
         net::inet_address addr = utils::resolve(_config.s3_address, std::nullopt).get();
 
-        _server.start(std::ref(_proxy), std::ref(_sl_controller)).get();
+        _server.start(std::ref(_proxy), std::ref(_sl_controller), *_ssg).get();
 
         // Note: from this point on, if start_server() throws for any reason,
         // it must first call stop_server() to stop the executor and server

@@ -1,9 +1,10 @@
 #pragma once
 
+#include <optional>
+#include <seastar/core/smp.hh>
 #include <seastar/http/httpd.hh>
 #include <string_view>
 #include "log.hh"
-#include <seastar/http/short_streams.hh>
 #include "s3_op_handle_result.hh"
 #include "seastar/core/sstring.hh"
 #include "service/qos/service_level_controller.hh"
@@ -25,6 +26,7 @@ struct s3_req_state{
 class s3_api_router : public handler_base {
     service::storage_proxy& _proxy;
     [[maybe_unused]]qos::service_level_controller& _sl_controller;
+    std::optional<seastar::smp_service_group> _ssg;
 
 private:
     s3_req_state init_req_state(std::unique_ptr<request> req);
@@ -32,8 +34,12 @@ private:
 
 public:
     s3_api_router(service::storage_proxy& proxy,
-                   qos::service_level_controller& sl_controller)
-    :_proxy(proxy), _sl_controller(sl_controller){}
+                   qos::service_level_controller& sl_controller,
+                   std::optional<seastar::smp_service_group> ssg = std::nullopt)
+    :_proxy(proxy)
+    , _sl_controller(sl_controller)
+    , _ssg(ssg)
+    {}
 
     future<std::unique_ptr<reply>> handle(const sstring& path,
             std::unique_ptr<request> req, std::unique_ptr<reply> rep) override;

@@ -1,10 +1,41 @@
 #include "base_handler.hh"
+
+#include <exception>
+#include <seastar/core/coroutine.hh>
+
+#include "data_dictionary/data_dictionary.hh"
 #include "types/types.hh"
 #include "utils.hh"
 
 namespace s3 {
 
 static logging::logger base_logger("s3_base_handler");
+
+future<std::optional<s3_op_handle_result>>
+base_handler::get_bucket_info(const sstring& bucket, internal::bucket_info* info_out) {
+    std::optional<internal::bucket_info> bucket_opt;
+    try {
+        bucket_opt = co_await internal::get_bucket(_proxy, bucket);
+    } catch (...) {
+        base_logger.error("bucket[{}] check failed: {}", bucket, std::current_exception());
+        co_return make_error_result(
+            reply::status_type::internal_server_error,
+            "InternalError",
+            "Failed to check bucket metadata.");
+    }
+
+    if (!bucket_opt || bucket_opt->status != internal::bucket_status::active) {
+        co_return make_error_result(
+            http::reply::status_type::not_found,
+            "NoSuchBucket",
+            ::format("The specified bucket {} does not exist", bucket));
+    }
+
+    if (info_out) {
+        *info_out = std::move(*bucket_opt);
+    }
+    co_return std::nullopt;
+}
 
 void base_handler::populate_common_headers(
     const sstring& bucket,

@@ -1,10 +1,20 @@
 #include "bucket_handler.hh"
+#include "data_dictionary/data_dictionary.hh"
+#include "s3/internal/bucket.hh"
 #include "utils.hh"
 #include "utils/base64.hh"
 
 #include <fmt/format.h>
+#if __has_include(<rapidxml.h>)
+#include <rapidxml.h>
+#else
+#include <rapidxml/rapidxml.hpp>
+#endif
+#include <seastar/util/short_streams.hh>
 
 #include <algorithm>
+#include <exception>
+#include <string_view>
 #include <variant>
 
 namespace s3 {
@@ -54,42 +64,152 @@ static void try_tighten_lower_bound(list_objects_params& p, sstring key, bool in
     }
 }
 
+static constexpr std::string_view default_bucket_region = "default";
+static constexpr std::string_view default_bucket_owner = "default";
+
+static bool parse_create_bucket_configuration_xml(sstring& body, sstring& region_out) {
+    if (trim_ascii_whitespace(body).empty()) {
+        return true;
+    }
+
+    auto doc = std::make_unique<rapidxml::xml_document<>>();
+    try {
+        doc->parse<0>(body.data());
+    } catch (const rapidxml::parse_error&) {
+        return false;
+    }
+
+    auto* root = doc->first_node("CreateBucketConfiguration");
+    if (!root || root->next_sibling() != nullptr) {
+        return false;
+    }
+    if (auto* loc = root->first_node("LocationConstraint")) {
+        auto val = trim_ascii_whitespace(std::string_view(loc->value(), loc->value_size()));
+        if (!val.empty()) {
+            region_out = sstring(val);
+        }
+    }
+    return true;
+}
+
 future<s3_op_handle_result>
 bucket_handler::operator()(s3_req_state&& req_state) {
-    if (op_from_method(req_state.method.c_str()) != OP_GET) {
+    switch (op_from_method(req_state.method.c_str())) {
+        case OP_PUT:
+            co_return co_await handle_create_bucket(req_state.bucket, std::move(req_state.req));
+        case OP_HEAD:
+            co_return co_await handle_head_bucket(req_state.bucket, std::move(req_state.req));
+        case OP_GET: {
+            const auto& qparams = req_state.req->query_parameters;
+            if (qparams.contains("location")) {
+                co_return co_await handle_get_bucket_location(req_state.bucket, std::move(req_state.req));
+            } else if (qparams.contains("policy") || qparams.contains("cors") || qparams.contains("acl")) {
+                if (auto err = co_await get_bucket_info(req_state.bucket)) {
+                    co_return std::move(*err);
+                }
+                // todo currently unsupported
+                s3_op_handle_result res;
+                res.status = reply::status_type::ok;
+                co_return res;
+            }
+            if (qparams.contains("list-type")) {
+                // handle list objects v2
+                co_return co_await handle_list_objects(req_state.bucket, std::move(req_state.req), true);
+            }
+            // handle list objects v1
+            co_return co_await handle_list_objects(req_state.bucket, std::move(req_state.req), false);
+        }
+        default:
+            co_return make_error_result(
+                reply::status_type::method_not_allowed,
+                "MethodNotAllowed",
+                "The specified method is not allowed against this bucket resource.");
+    }
+}
+
+future<s3_op_handle_result>
+bucket_handler::handle_create_bucket(const sstring& bucket, std::unique_ptr<request> req) {
+    blogger.debug("handle create bucket[{}]", bucket);
+    if (!validate_bucket_name(bucket)) {
         co_return make_error_result(
-            reply::status_type::method_not_allowed,
-            "MethodNotAllowed",
-            "The specified method is not allowed against this bucket resource.");
+            reply::status_type::bad_request,
+            "InvalidBucketName",
+            "The specified bucket is not valid.");
     }
 
-    const auto& qparams = req_state.req->query_parameters;
-    if (qparams.contains("location")) {
-        co_return co_await handle_get_bucket_location(req_state.bucket, std::move(req_state.req));
-    }else if (qparams.contains("policy") || qparams.contains("cors") || qparams.contains("acl")){
-        // todo  currently unsupported
-        s3_op_handle_result res;
-        res.status = reply::status_type::ok;
-        co_return res;
+    sstring region(default_bucket_region);
+    if (req->content_stream) {
+        sstring body = co_await seastar::util::read_entire_stream_contiguous(*req->content_stream);
+        if (!parse_create_bucket_configuration_xml(body, region)) {
+            co_return make_error_result(
+                reply::status_type::bad_request,
+                "MalformedXML",
+                "The XML you provided was not well-formed or did not validate against our published schema.");
+        }
     }
 
-    if (qparams.contains("list-type")) {
-        // handle list objects v2
-        co_return co_await handle_list_objects(req_state.bucket, std::move(req_state.req), true);
+    internal::create_bucket_result create_res;
+    try {
+        create_res = co_await internal::create_bucket(
+            _proxy, bucket, sstring(default_bucket_owner), region, internal::default_bucket_shards, _ssg);
+    }catch (...) {
+        blogger.error("create bucket[{}] failed: {}", bucket, std::current_exception());
+        co_return make_error_result(
+            reply::status_type::internal_server_error,
+            "InternalError",
+            "Failed to create bucket.");
     }
 
-    // handle list objects v1
-    co_return co_await handle_list_objects(req_state.bucket, std::move(req_state.req), false);
+    switch (create_res.status) {
+        case internal::create_bucket_status::created: {
+            s3_op_handle_result res;
+            res.status = reply::status_type::ok;
+            res.header["Location"] = "/" + bucket;
+            co_return res;
+        }
+        case internal::create_bucket_status::already_owned_by_you:
+            co_return make_error_result(
+                reply::status_type::conflict,
+                "BucketAlreadyOwnedByYou",
+                "Your previous request to create the named bucket succeeded and you already own it.");
+        case internal::create_bucket_status::already_exists:
+            co_return make_error_result(
+                reply::status_type::conflict,
+                "BucketAlreadyExists",
+                "The requested bucket name is not available. The bucket namespace is shared by all users of the system. Select a different name and try again.");
+        default:
+            co_return make_error_result(
+                reply::status_type::internal_server_error,
+                "InternalError",
+                ::format("Unexpected bucket creation status {}.", static_cast<int>(create_res.status)));
+    }
+
+}
+
+future<s3_op_handle_result>
+bucket_handler::handle_head_bucket(const sstring& bucket, std::unique_ptr<request> req) {
+    blogger.debug("handle head bucket[{}]", bucket);
+    internal::bucket_info info;
+    if (auto err = co_await get_bucket_info(bucket, &info)) {
+        co_return std::move(*err);
+    }
+    s3_op_handle_result res;
+    res.status = reply::status_type::ok;
+    res.header["x-amz-bucket-region"] = info.region;
+    co_return res;
 }
 
 future<s3_op_handle_result>
 bucket_handler::handle_get_bucket_location(const sstring& bucket, std::unique_ptr<request> req) {
     blogger.debug("handle get bucket[{}] location request", bucket);
+    internal::bucket_info info;
+    if (auto err = co_await get_bucket_info(bucket, &info)) {
+        co_return std::move(*err);
+    }
     s3_op_handle_result res;
     res.status = reply::status_type::ok;
     res.mime_type = mime_type_xml;
-    res.resp_body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
-                    "<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">default</LocationConstraint>\n";
+    res.resp_body = build_bucket_location_xml(info.region);
     co_return res;
 }
 
@@ -102,6 +222,11 @@ bucket_handler::handle_list_objects(const sstring& bucket, std::unique_ptr<reque
         co_return std::move(*res);
     }
     const auto& params = std::get<list_objects_params>(parsed);
+
+    internal::bucket_info info;
+    if (auto err = co_await get_bucket_info(bucket, &info)) {
+        co_return std::move(*err);
+    }
 
     blogger.debug("{} bucket[{}]: prefix='{}', delimiter='{}', max_keys={}, "
             "lower='{}' ({}), upper='{}', has_token={}, empty_range={}",
@@ -121,6 +246,7 @@ bucket_handler::handle_list_objects(const sstring& bucket, std::unique_ptr<reque
 
     internal::list_objects_query db_query{
         .bucket = bucket,
+        .shard_count = info.shard_count,
         .prefix = params.prefix,
         .delimiter = params.delimiter,
         .lower_key = params.lower_key,
@@ -277,6 +403,18 @@ bucket_handler::parse_list_objects_params_v2(const request& req) {
 
     finalize_empty_range(params);
     return params;
+}
+
+sstring
+bucket_handler::build_bucket_location_xml(std::string_view region) {
+    fmt::memory_buffer xml;
+    xml.reserve(160 + region.size());
+    auto out = fmt::appender(xml);
+    fmt::format_to(out,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">{}</LocationConstraint>\n",
+            xml_escape(region));
+    return sstring(xml.data(), xml.size());
 }
 
 sstring

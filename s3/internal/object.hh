@@ -36,6 +36,7 @@ seastar::future<bool> query_object(
     service::storage_proxy& proxy,
     const seastar::sstring& bucket,
     const seastar::sstring& object,
+    int32_t shard_count,
     const std::vector<seastar::sstring>& column_names, // Empty = wildcard (all columns)
     row_result_handler handle_row);
 
@@ -44,6 +45,7 @@ seastar::future<> mutate_object(
     service::storage_proxy& proxy,
     const seastar::sstring& bucket,
     const seastar::sstring& object,
+    int32_t shard_count,
     int64_t version,
     row_mutation_handler populate_row);
 

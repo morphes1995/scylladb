@@ -1,23 +1,39 @@
 #pragma once
 
+#include <optional>
 #include <string>
 #include <vector>
+
+#include <seastar/core/future.hh>
+#include <seastar/core/smp.hh>
 
 #include "api_router.hh"
 #include "bytes.hh"
 #include "cql3/selection/selection.hh"
 #include "log.hh"
+#include "s3/internal/bucket.hh"
 #include "utils/managed_bytes.hh"
 
 namespace s3 {
 
 class base_handler {
 public:
-    explicit base_handler(service::storage_proxy& proxy) : _proxy(proxy) {}
+    explicit base_handler(
+            service::storage_proxy& proxy,
+            std::optional<seastar::smp_service_group> ssg = std::nullopt)
+        : _proxy(proxy)
+        , _ssg(ssg) {}
 
 protected:
     service::storage_proxy& _proxy;
+    std::optional<seastar::smp_service_group> _ssg;
     virtual future<s3_op_handle_result> operator()(s3_req_state&& req_state) = 0;
+
+    // Verifies the bucket exists and is active. Returns std::nullopt on success or an error response otherwise.
+    // populating `info_out` if non-null
+    future<std::optional<s3_op_handle_result>> get_bucket_info(
+        const sstring& bucket,
+        internal::bucket_info* info_out = nullptr);
 
     template <typename Fn>
     void for_each_present_cell(

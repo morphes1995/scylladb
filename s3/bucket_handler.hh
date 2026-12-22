@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -62,16 +63,22 @@ struct list_objects_params {
 
 class bucket_handler : public base_handler {
 public:
-    explicit bucket_handler(service::storage_proxy& proxy) : base_handler(proxy) {}
+    explicit bucket_handler(
+            service::storage_proxy& proxy,
+            std::optional<seastar::smp_service_group> ssg = std::nullopt)
+        : base_handler(proxy, ssg) {}
 
     future<s3_op_handle_result> operator()(s3_req_state&& req_state) override;
 
 private:
+    future<s3_op_handle_result> handle_create_bucket(const sstring& bucket, std::unique_ptr<request> req);
+    future<s3_op_handle_result> handle_head_bucket(const sstring& bucket, std::unique_ptr<request> req);
     future<s3_op_handle_result> handle_get_bucket_location(const sstring& bucket, std::unique_ptr<request> req);
     future<s3_op_handle_result> handle_list_objects(const sstring& bucket, std::unique_ptr<request> req, bool is_v2);
     static std::variant<list_objects_params, s3_op_handle_result> parse_list_objects_params_common(const request& req, bool is_v2);
     static std::variant<list_objects_params, s3_op_handle_result> parse_list_objects_params_v1(const request& req);
     static std::variant<list_objects_params, s3_op_handle_result> parse_list_objects_params_v2(const request& req);
+    static sstring build_bucket_location_xml(std::string_view region);
     static sstring build_list_objects_xml(
             const sstring& bucket,
             const list_objects_params& params,

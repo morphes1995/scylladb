@@ -9,16 +9,19 @@
 namespace s3 {
 
 void server::set_routes(routes& r) {
-    s3_api_router* router = new s3_api_router(_proxy, _sl_controller);
+    s3_api_router* router = new s3_api_router(_proxy, _sl_controller, _ssg);
     // api_handler handle all PUT/GET/HEAD s3 requests
     r.add(new match_rule(router),operation_type::PUT);
     r.add(new match_rule(router),operation_type::GET);
     r.add(new match_rule(router),operation_type::HEAD);
 }
-server::server(service::storage_proxy& proxy, qos::service_level_controller& sl_controller)
+server::server(service::storage_proxy& proxy,
+               qos::service_level_controller& sl_controller,
+               std::optional<seastar::smp_service_group> ssg)
         : _http_server("http-s3")
         , _proxy(proxy)
         , _sl_controller(sl_controller)
+        , _ssg(ssg)
         , _enabled_servers{}
         , _pending_requests{}
         {

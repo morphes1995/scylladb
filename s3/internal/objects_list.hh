@@ -7,6 +7,8 @@
 #include <seastar/core/future.hh>
 #include <seastar/core/sstring.hh>
 
+#include "s3/internal/bucket.hh"
+
 namespace service {
 class storage_proxy;
 }
@@ -29,6 +31,7 @@ struct list_entry {
 
 struct list_objects_query {
     seastar::sstring bucket;
+    int32_t shard_count;
     seastar::sstring prefix;
     seastar::sstring delimiter;
     seastar::sstring lower_key;

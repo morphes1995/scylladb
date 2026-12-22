@@ -327,11 +327,13 @@ future<list_objects_result> list_objects(
         const list_objects_query& query) {
     schema_ptr schema = get_object_metadata_schema(proxy);
 
-    // Group the 1024 bucket shards by the Seastar CPU shard owning their partition token.
+    // Group the bucket shards by the Seastar CPU shard owning their partition token.
+    SCYLLA_ASSERT(query.shard_count > 0);
+    const int32_t shard_count = query.shard_count;
     auto erm = proxy.local_db().find_column_family(schema->id()).get_effective_replication_map();
     const auto& sharder = erm->get_sharder(*schema);
     std::vector<std::vector<int32_t>> per_cpu_bucket_shards(smp::count);
-    for (int32_t bs = 0; bs < default_bucket_shards; ++bs) {
+    for (int32_t bs = 0; bs < shard_count; ++bs) {
         partition_key pk = make_bucket_shard_pk(query.bucket, bs);
         dht::decorated_key dk = dht::decorate_key(*schema, pk);
         unsigned cpu_shard = sharder.shard_for_reads(dk.token());
@@ -352,7 +354,7 @@ future<list_objects_result> list_objects(
 
     auto& proxy_sharded = proxy.container();
     logger.debug("list_objects bucket[{}] fanning out {} bucket shards across {} active CPU shards",
-            query.bucket, default_bucket_shards, effective_shards.size());
+            query.bucket, shard_count, effective_shards.size());
     co_await seastar::coroutine::parallel_for_each(effective_shards, [&] (unsigned cpu_shard) -> future<> {
         auto bs_list = std::move(per_cpu_bucket_shards[cpu_shard]);
         shard_results[cpu_shard] = co_await proxy_sharded.invoke_on(

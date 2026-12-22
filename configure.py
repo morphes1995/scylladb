@@ -1282,11 +1282,13 @@ s3 = [
     's3/base_handler.cc',
     's3/bucket_handler.cc',
     's3/controller.cc',
+    's3/internal/bucket.cc',
     's3/internal/common.cc',
     's3/internal/object.cc',
     's3/internal/objects_list.cc',
     's3/internal/schema.cc',
     's3/object_handler.cc',
+    's3/service_handler.cc',
     's3/server.cc',
     's3/utils.cc',
 ]

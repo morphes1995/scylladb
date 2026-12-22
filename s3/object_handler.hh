@@ -19,7 +19,10 @@ public:
         fragmented_temporary_buffer buffer;
         sstring md5sum;
     };
-    object_handler(service::storage_proxy& proxy): base_handler(proxy){}
+    object_handler(
+            service::storage_proxy& proxy,
+            std::optional<seastar::smp_service_group> ssg = std::nullopt)
+        : base_handler(proxy, ssg) {}
     future<s3_op_handle_result> operator()(s3_req_state&& req_state) override;
 
 private:
@@ -30,6 +33,7 @@ private:
     future<s3_op_handle_result> query_object_cells(
         const sstring& bucket,
         const sstring& object,
+        int32_t shard_count,
         const std::vector<sstring>& column_names,
         seastar::noncopyable_function<void(const std::string&, bytes_view, s3_op_handle_result&)> handle_cell);
 

@@ -1,6 +1,7 @@
 #include "api_router.hh"
-#include "object_handler.hh"
 #include "bucket_handler.hh"
+#include "object_handler.hh"
+#include "service_handler.hh"
 
 namespace s3 {
 
@@ -10,7 +11,7 @@ future<std::unique_ptr<reply>>
 s3_api_router::handle(const sstring& path,
     std::unique_ptr<request> req, std::unique_ptr<reply> rep){
     sstring url = req->get_url();
-     co_return co_await do_handle_api_request(std::move(req)).then_wrapped([url = std::move(url), rep = std::move(rep)](future<s3_op_handle_result> f) mutable {
+    co_return co_await do_handle_api_request(std::move(req)).then_wrapped([url = std::move(url), rep = std::move(rep)](future<s3_op_handle_result> f) mutable {
        s3_op_handle_result res = f.get();
        rep->_status = res.status;
        for(auto &item: res.header){
@@ -47,20 +48,19 @@ s3_api_router::init_req_state(std::unique_ptr<request> req){
 
 future<s3_op_handle_result>
 s3_api_router::do_handle_api_request(std::unique_ptr<request> req) {
-    s3_op_handle_result res;
     s3_req_state state = init_req_state(std::move(req));
-    if(!state.object.empty()){
+    if (!state.object.empty()) {
         // object op
-        object_handler handle_object(_proxy);
+        object_handler handle_object(_proxy, _ssg);
         co_return co_await handle_object(std::move(state));
-    }else{
+    }else if (!state.bucket.empty()) {
         // bucket op
-        bucket_handler handle_bucket(_proxy);
+        bucket_handler handle_bucket(_proxy, _ssg);
         co_return co_await handle_bucket(std::move(state));
     }
-
-    res.status = reply::status_type::ok;
-    co_return res;
+    // service op
+    service_handler handle_service(_proxy, _ssg);
+    co_return co_await handle_service(std::move(state));
 }
 
 }

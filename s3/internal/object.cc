@@ -31,13 +31,14 @@ future<bool> query_object(
     service::storage_proxy& proxy,
     const sstring& bucket,
     const sstring& object,
+    int32_t shard_count,
     const std::vector<sstring>& column_names,
     row_result_handler handle_row) {
 
     schema_ptr schema = get_object_metadata_schema(proxy);
 
     // 1. Assemble partition and clustering keys
-    partition_key pk = make_object_pk(bucket, object);
+    partition_key pk = make_object_pk(bucket, object, shard_count);
     clustering_key ck = make_object_ck(object);
 
     dht::partition_range_vector partition_ranges{dht::partition_range(dht::decorate_key(*schema, pk))};
@@ -110,12 +111,13 @@ future<> mutate_object(
     service::storage_proxy& proxy,
     const sstring& bucket,
     const sstring& object,
+    int32_t shard_count,
     int64_t version,
     row_mutation_handler populate_row) {
 
     schema_ptr schema = get_object_metadata_schema(proxy);
 
-    partition_key pk = make_object_pk(bucket, object);
+    partition_key pk = make_object_pk(bucket, object, shard_count);
     clustering_key ck = make_object_ck(object, version);
 
     mutation m(schema, std::move(pk));

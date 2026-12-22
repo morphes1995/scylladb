@@ -70,6 +70,7 @@ future<s3_op_handle_result>
 object_handler::query_object_cells(
     const sstring& bucket,
     const sstring& object,
+    int32_t shard_count,
     const std::vector<sstring>& column_names,
     seastar::noncopyable_function<void(const std::string&, bytes_view, s3_op_handle_result&)> handle_cell) {
     s3_op_handle_result res;
@@ -79,6 +80,7 @@ object_handler::query_object_cells(
             _proxy,
             bucket,
             object,
+            shard_count,
             column_names,
             [&] (const std::vector<managed_bytes_opt>& row, const cql3::selection::selection& selection) {
                 for_each_present_cell(row, selection, [&] (const std::string& column_name, bytes_view c) {
@@ -86,16 +88,30 @@ object_handler::query_object_cells(
                 });
             });
     } catch (...) {
-        res.status = reply::status_type::internal_server_error;
-        co_return res;
+        co_return make_error_result(
+            reply::status_type::internal_server_error,
+            "InternalError",
+            "Failed to query object metadata.");
     }
 
-    res.status = found ? reply::status_type::ok : reply::status_type::not_found;
+    if (!found) {
+        co_return make_error_result(
+            reply::status_type::not_found,
+            "NoSuchKey",
+            ::format("The specified key (bucket:{} object:{}) does not exist.", bucket, object));
+    }
+
+    res.status = reply::status_type::ok;
     co_return res;
 }
 
 future<s3_op_handle_result>
 object_handler::handle_object_put(sstring& bucket, sstring& object, std::unique_ptr<request> req) {
+    internal::bucket_info info;
+    if (auto err = co_await get_bucket_info(bucket, &info)) {
+        co_return std::move(*err);
+    }
+
     int32_t size = req->content_length;
     auto payload = co_await read_and_hash_payload(*req->content_stream, size);
     auto payload_view = fragmented_temporary_buffer::view(payload.buffer);
@@ -106,6 +122,7 @@ object_handler::handle_object_put(sstring& bucket, sstring& object, std::unique_
             _proxy,
             bucket,
             object,
+            info.shard_count,
             object_version_clock::now(),
             [&] (const schema& s, deletable_row& row, api::timestamp_type now) {
                 apply_live_cell(s, row, bytes("size"), now, int32_type->decompose(size));
@@ -114,9 +131,11 @@ object_handler::handle_object_put(sstring& bucket, sstring& object, std::unique_
                 apply_live_cell(s, row, bytes("inlined"), now, boolean_type->decompose(true));
             });
     } catch (...) {
-        s3_op_handle_result res;
-        res.status = reply::status_type::internal_server_error;
-        co_return res;
+        ologger.error("put object {}/{} failed: {}", bucket, object, std::current_exception());
+        co_return make_error_result(
+            reply::status_type::internal_server_error,
+            "InternalError",
+            "Failed to write object metadata.");
     }
 
     s3_op_handle_result res;
@@ -128,7 +147,12 @@ object_handler::handle_object_put(sstring& bucket, sstring& object, std::unique_
 
 future<s3_op_handle_result>
 object_handler::handle_object_get(sstring& bucket, sstring& object, std::unique_ptr<request> req) {
-    return query_object_cells(bucket, object, {}/*wildcard*/,
+    internal::bucket_info info;
+    if (auto err = co_await get_bucket_info(bucket, &info)) {
+        co_return std::move(*err);
+    }
+
+    co_return co_await query_object_cells(bucket, object, info.shard_count, {}/*wildcard*/,
         [&bucket, &object, this] (const std::string& column_name, bytes_view c, s3_op_handle_result& res) {
             if (column_name == "payload") {
                 sstring payload = sstring(to_sstring_view(c));
@@ -142,7 +166,12 @@ object_handler::handle_object_get(sstring& bucket, sstring& object, std::unique_
 
 future<s3_op_handle_result>
 object_handler::handle_object_head(sstring& bucket, sstring& object, std::unique_ptr<request> req) {
-    return query_object_cells(bucket, object, {"size", "etag", "time"},
+    internal::bucket_info info;
+    if (auto err = co_await get_bucket_info(bucket, &info)) {
+        co_return std::move(*err);
+    }
+
+    co_return co_await query_object_cells(bucket, object, info.shard_count, {"size", "etag", "time"},
         [&bucket, &object, this] (const std::string& column_name, bytes_view c, s3_op_handle_result& res) {
             populate_common_headers(bucket, object, column_name, c, res);
         });

@@ -2,10 +2,14 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
+#include <chrono>
+#include <seastar/core/lowres_clock.hh>
+#include <seastar/core/timed_out_error.hh>
 #include <seastar/net/dns.hh>
 #include "controller.hh"
 #include "db/config.hh"
 #include "gms/gossiper.hh"
+#include "s3/op_tracker.hh"
 #include "s3/internal/schema.hh"
 #include "service/migration_manager.hh"
 #include "service/qos/service_level_controller.hh"
@@ -33,6 +37,8 @@ controller::controller(
     , _config(config)
 {
 }
+
+controller::~controller() = default;
 
 sstring controller::name() const {
     return "s3_controller";
@@ -67,7 +73,8 @@ future<> controller::start_server() {
 
         net::inet_address addr = utils::resolve(_config.s3_address, std::nullopt).get();
 
-        _server.start(std::ref(_proxy), std::ref(_sl_controller), *_ssg).get();
+        _op_tracker.start().get();
+        _server.start(std::ref(_proxy), std::ref(_sl_controller), std::ref(_op_tracker), *_ssg).get();
 
         // Note: from this point on, if start_server() throws for any reason,
         // it must first call stop_server() to stop the executor and server
@@ -99,9 +106,21 @@ future<> controller::stop_server() {
         if (!_ssg) {
             return;
         }
+        static constexpr auto shutdown_drain_timeout = std::chrono::seconds(30);
+        logger.info("Stopping s3 server: denying new requests and draining in-flight operations");
+        try {
+            const auto deadline = lowres_clock::now() + shutdown_drain_timeout;
+            _op_tracker.invoke_on_all([deadline] (op_tracker& tracker) {
+                return tracker.shutdown_and_drain(deadline);
+            }).get();
+        } catch (const timed_out_error&) {
+            logger.warn("Timed out waiting for in-flight S3 operations to drain; forcing HTTP connections to close");
+        }
         _server.stop().get();
+        _op_tracker.stop().get();
         _listen_addresses.clear();
         destroy_smp_service_group(_ssg.value()).get();
+        _ssg.reset();
     });
 }
 

@@ -13,6 +13,7 @@ target_sources(s3
     internal/objects_list.cc
     internal/schema.cc
     object_handler.cc
+    op_tracker.cc
     server.cc
     service_handler.cc
     utils.cc

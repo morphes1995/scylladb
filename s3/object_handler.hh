@@ -21,10 +21,12 @@ public:
     };
     object_handler(
             service::storage_proxy& proxy,
+            op_tracker& op_tracker,
             std::optional<seastar::smp_service_group> ssg = std::nullopt)
-        : base_handler(proxy, ssg) {}
+        : base_handler(proxy, op_tracker, ssg) {}
 
 protected:
+    bool needs_bucket_write_tracking(const s3_req_state& req_state) const noexcept override;
     future<std::optional<s3_op_handle_result>> pre_handle(s3_req_state& req_state) override;
     future<s3_op_handle_result> do_handle(s3_req_state& req_state) override;
 

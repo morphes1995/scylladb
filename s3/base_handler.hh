@@ -20,8 +20,10 @@ class base_handler {
 public:
     explicit base_handler(
             service::storage_proxy& proxy,
+            op_tracker& op_tracker,
             std::optional<seastar::smp_service_group> ssg = std::nullopt)
         : _proxy(proxy)
+        , _op_tracker(op_tracker)
         , _ssg(ssg) {}
     virtual ~base_handler() = default;
 
@@ -30,17 +32,20 @@ public:
 
 protected:
     service::storage_proxy& _proxy;
+    op_tracker& _op_tracker;
     std::optional<seastar::smp_service_group> _ssg;
 
-    // Pre-execution callback: auth, bucket existence, ACL/policy checks.
+    // Pre-execution callback: operation tracking, auth, bucket existence, and ACL/policy checks.
     virtual future<std::optional<s3_op_handle_result>> pre_handle(s3_req_state& req_state);
     // Core request dispatch implemented by concrete handlers.
     virtual future<s3_op_handle_result> do_handle(s3_req_state& req_state) = 0;
     // Post-execution callback: always runs after pre_handle/do_handle
-    virtual future<> post_handle(const s3_req_state& req_state, s3_op_handle_result& res);
+    virtual future<> post_handle(s3_req_state& req_state, s3_op_handle_result& res);
 
     // Controls whether base_handler::pre_handle() loads req_state.bucket_info and checks bucket ACLs.
     virtual bool needs_bucket_check(const s3_req_state& req_state) const noexcept { return true; }
+    // Controls whether write ops in this handler also enter per-bucket write tracking for DeleteBucket draining.
+    virtual bool needs_bucket_write_tracking(const s3_req_state& req_state) const noexcept { return false; }
 
     future<std::optional<s3_op_handle_result>> authenticate(s3_req_state& req_state);
     future<std::optional<s3_op_handle_result>> check_bucket_acl(const s3_req_state& req_state);

@@ -52,15 +52,15 @@ s3_api_router::do_handle_api_request(std::unique_ptr<request> req) {
     s3_req_state state = init_req_state(std::move(req));
     if (!state.object.empty()) {
         // object op
-        object_handler handle_object(_proxy, _ssg);
+        object_handler handle_object(_proxy, _op_tracker, _ssg);
         co_return co_await handle_object(std::move(state));
     }else if (!state.bucket.empty()) {
         // bucket op
-        bucket_handler handle_bucket(_proxy, _ssg);
+        bucket_handler handle_bucket(_proxy, _op_tracker, _ssg);
         co_return co_await handle_bucket(std::move(state));
     }
     // service op
-    service_handler handle_service(_proxy, _ssg);
+    service_handler handle_service(_proxy, _op_tracker, _ssg);
     co_return co_await handle_service(std::move(state));
 }
 

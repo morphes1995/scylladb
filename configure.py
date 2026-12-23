@@ -1288,6 +1288,7 @@ s3 = [
     's3/internal/objects_list.cc',
     's3/internal/schema.cc',
     's3/object_handler.cc',
+    's3/op_tracker.cc',
     's3/service_handler.cc',
     's3/server.cc',
     's3/utils.cc',

@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <exception>
+#include <fmt/ranges.h>
 #include <seastar/core/coroutine.hh>
 
 #include "data_dictionary/data_dictionary.hh"
@@ -35,6 +36,42 @@ base_handler::operator()(s3_req_state&& req_state) {
 
 future<std::optional<s3_op_handle_result>>
 base_handler::pre_handle(s3_req_state& req_state) {
+    // Enter op_tracker
+    const auto kind = is_write_op(req_state.op) ? op_kind::write : op_kind::read;
+    const bool bucket_write = (kind == op_kind::write) && needs_bucket_write_tracking(req_state);
+    const auto enter_status = bucket_write
+            ? _op_tracker.try_enter_bucket_write(req_state.bucket, req_state.op_guard)
+            : _op_tracker.try_enter(kind, req_state.op_guard);
+
+    switch (enter_status) {
+        case op_enter_status::ok:
+            base_logger.debug("entered op tracker kind={} op={} bucket={} object={} params={} reads={} writes={} bucket_writes={}",
+                    kind == op_kind::write ? "write" : "read",
+                    req_state.method, req_state.bucket, req_state.object,
+                    req_state.req->query_parameters,
+                    _op_tracker.in_flight_read_count(),
+                    _op_tracker.in_flight_write_count(),
+                    bucket_write ? _op_tracker.bucket_in_flight_write_count(req_state.bucket) : 0);
+            break;
+        case op_enter_status::server_shutting_down: {
+            base_logger.debug("s3 server is shutting down, reject op={} bucket={} object={}",
+                    req_state.method, req_state.bucket, req_state.object);
+            auto err = make_error_result(
+                http::reply::status_type::service_unavailable,
+                "ServiceUnavailable",
+                "S3 server is shutting down, rejecting new requests.");
+            err.header["Connection"] = "close";
+            co_return err;
+        }
+        case op_enter_status::bucket_draining:
+            base_logger.debug("bucket {} is in drain mode, reject write op={} object={}",
+                    req_state.bucket, req_state.method, req_state.object);
+            co_return make_error_result(
+                http::reply::status_type::forbidden,
+                "Operation not allowed",
+                ::format("Write operation on deleting bucket {} is not allowed", req_state.bucket));
+    }
+
     if (auto auth_err = co_await authenticate(req_state)) {
         co_return auth_err;
     }
@@ -55,7 +92,8 @@ base_handler::pre_handle(s3_req_state& req_state) {
 }
 
 future<>
-base_handler::post_handle(const s3_req_state& req_state, s3_op_handle_result& res) {
+base_handler::post_handle(s3_req_state& req_state, s3_op_handle_result& res) {
+    req_state.op_guard.release();
     auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - req_state.start_time).count();
     base_logger.debug("completed op={} bucket={} object={} status={} caller={} elapsed_us={}",

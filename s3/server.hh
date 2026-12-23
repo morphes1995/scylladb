@@ -16,11 +16,15 @@
 #include <seastar/core/units.hh>
 
 namespace s3 {
+
+class op_tracker;
+
 class server {
     static constexpr size_t content_length_limit = 16*MB;
     httpd::http_server _http_server;
     service::storage_proxy& _proxy;
     qos::service_level_controller& _sl_controller;
+    op_tracker& _op_tracker;
     std::optional<seastar::smp_service_group> _ssg;
     utils::small_vector<std::reference_wrapper<seastar::httpd::http_server>, 2> _enabled_servers;
     seastar::gate _pending_requests;
@@ -28,6 +32,7 @@ class server {
 public:
     server(service::storage_proxy& proxy,
            qos::service_level_controller& sl_controller,
+           op_tracker& op_tracker,
            std::optional<seastar::smp_service_group> ssg = std::nullopt);
 
     future<> init(net::inet_address addr, std::optional<uint16_t> port);

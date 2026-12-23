@@ -65,8 +65,9 @@ class bucket_handler : public base_handler {
 public:
     explicit bucket_handler(
             service::storage_proxy& proxy,
+            op_tracker& op_tracker,
             std::optional<seastar::smp_service_group> ssg = std::nullopt)
-        : base_handler(proxy, ssg) {}
+        : base_handler(proxy, op_tracker, ssg) {}
 
 protected:
     bool needs_bucket_check(const s3_req_state& req_state) const noexcept override;

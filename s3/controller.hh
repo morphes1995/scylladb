@@ -29,6 +29,7 @@ namespace s3 {
 
 using namespace seastar;
 
+class op_tracker;
 class server;
 
 class controller : public protocol_server {
@@ -38,6 +39,7 @@ class controller : public protocol_server {
     sharded<qos::service_level_controller>& _sl_controller;
     const db::config& _config;
     std::vector<socket_address> _listen_addresses;
+    sharded<op_tracker> _op_tracker;
     sharded<server> _server;
     std::optional<smp_service_group> _ssg;
 
@@ -49,6 +51,7 @@ public:
         sharded<qos::service_level_controller>& sl_controller,
         const db::config& config,
         seastar::scheduling_group sg);
+    ~controller() override;
 
     virtual sstring name() const override;
     virtual sstring protocol() const override;

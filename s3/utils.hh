@@ -20,6 +20,19 @@ enum http_op {
 };
 http_op op_from_method(const char *method);
 
+inline bool is_write_op(http_op op) noexcept {
+    return op == OP_PUT
+        || op == OP_DELETE
+        || op == OP_POST
+        || op == OP_COPY;
+}
+
+inline bool is_read_op(http_op op) noexcept {
+    return op == OP_GET
+        || op == OP_HEAD
+        || op == OP_OPTIONS;
+}
+
 
 // Used for generating object version nano timestamps.
 using timestamp_type = int64_t;

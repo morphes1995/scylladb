@@ -7,6 +7,7 @@
 #include <string_view>
 #include "log.hh"
 #include "s3/internal/bucket.hh"
+#include "s3/op_tracker.hh"
 #include "s3_op_handle_result.hh"
 #include "seastar/core/sstring.hh"
 #include "service/qos/service_level_controller.hh"
@@ -34,12 +35,14 @@ struct s3_req_state{
     // Populated by pre_handle() and consumed by do_handle() / post_handle().
     s3_auth_context auth;
     std::optional<internal::bucket_info> bucket_info;
+    s3::op_guard op_guard;
     std::chrono::steady_clock::time_point start_time = std::chrono::steady_clock::now();
 };
 
 class s3_api_router : public handler_base {
     service::storage_proxy& _proxy;
     [[maybe_unused]]qos::service_level_controller& _sl_controller;
+    op_tracker& _op_tracker;
     std::optional<seastar::smp_service_group> _ssg;
 
 private:
@@ -49,9 +52,11 @@ private:
 public:
     s3_api_router(service::storage_proxy& proxy,
                    qos::service_level_controller& sl_controller,
+                   op_tracker& op_tracker,
                    std::optional<seastar::smp_service_group> ssg = std::nullopt)
     :_proxy(proxy)
     , _sl_controller(sl_controller)
+    , _op_tracker(op_tracker)
     , _ssg(ssg)
     {}
 

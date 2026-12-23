@@ -10,6 +10,10 @@ namespace s3{
 
 static logging::logger ologger("s3_object_handler");
 
+bool object_handler::needs_bucket_write_tracking(const s3_req_state& req_state) const noexcept {
+    return is_write_op(req_state.op);
+}
+
 future<std::optional<s3_op_handle_result>>
 object_handler::pre_handle(s3_req_state& req_state) {
     if (auto err = co_await base_handler::pre_handle(req_state)) {

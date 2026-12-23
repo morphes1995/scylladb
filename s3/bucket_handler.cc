@@ -10,9 +10,11 @@
 #else
 #include <rapidxml/rapidxml.hpp>
 #endif
+#include <seastar/core/lowres_clock.hh>
 #include <seastar/util/short_streams.hh>
 
 #include <algorithm>
+#include <chrono>
 #include <exception>
 #include <string_view>
 #include <variant>
@@ -106,6 +108,8 @@ bucket_handler::do_handle(s3_req_state& req_state) {
     switch (req_state.op) {
         case OP_PUT:
             co_return co_await handle_create_bucket(req_state);
+        case OP_DELETE:
+            co_return co_await handle_delete_bucket(req_state);
         case OP_HEAD:
             co_return co_await handle_head_bucket(req_state);
         case OP_GET: {
@@ -164,11 +168,10 @@ bucket_handler::handle_create_bucket(const s3_req_state& req_state) {
         create_res = co_await internal::create_bucket(
             _proxy, bucket, owner, region, internal::default_bucket_shards, _ssg);
     }catch (...) {
-        blogger.error("create bucket[{}] failed: {}", bucket, std::current_exception());
         co_return make_error_result(
             reply::status_type::internal_server_error,
             "InternalError",
-            "Failed to create bucket.");
+            format("create bucket[{}] failed: {}", bucket, std::current_exception()));
     }
 
     switch (create_res.status) {
@@ -195,6 +198,79 @@ bucket_handler::handle_create_bucket(const s3_req_state& req_state) {
                 ::format("Unexpected bucket creation status {}.", static_cast<int>(create_res.status)));
     }
 
+}
+
+future<s3_op_handle_result>
+bucket_handler::handle_delete_bucket(const s3_req_state& req_state) {
+    const sstring& bucket = req_state.bucket;
+    const sstring& owner = req_state.auth.caller_id.empty()
+            ? sstring(default_bucket_owner)
+            : req_state.auth.caller_id;
+    const internal::bucket_info& bucket_info = *req_state.bucket_info;
+    blogger.debug("handle delete bucket[{}] id={} caller={}", bucket, bucket_info.id, owner);
+
+    // Phase 0: Fast-fail ownership and emptiness precheck before flipping status to `deleting`,
+    // avoiding Paxos LWT, write draining, and write disruption on non-empty buckets.
+    if (!owner.empty() && bucket_info.owner != owner) {
+        co_return make_error_result(
+            reply::status_type::forbidden,
+            "AccessDenied", "Access Denied.");
+    }
+    if (!co_await internal::is_bucket_empty(_proxy, bucket_info.id, bucket_info.shard_count)) {
+        co_return make_error_result(
+            reply::status_type::conflict,
+            "BucketNotEmpty",
+            format("bucket[{}] id={} precheck found non-empty bucket", bucket, bucket_info.id));
+    }
+
+    // Phase 1: Atomically mark bucket status active -> deleting via LWT.
+    auto mark_res = co_await internal::mark_bucket_deleting(_proxy, bucket, owner, _ssg);
+    switch (mark_res.status) {
+        case internal::mark_bucket_deleting_status::ok:
+            break;
+        case internal::mark_bucket_deleting_status::not_found:
+            co_return make_error_result(
+                reply::status_type::not_found,
+                "NoSuchBucket",
+                ::format("The specified bucket {} does not exist", bucket));
+        case internal::mark_bucket_deleting_status::access_denied:
+            co_return make_error_result(
+                reply::status_type::forbidden,
+                "AccessDenied", "Access Denied.");
+    }
+    const auto& old_bucket_info = *mark_res.old_bucket_info;
+
+    // Phase 2 & 3: Drain in-flight writes, then verify the bucket is empty.
+    // todo cross nodes drain
+    bool empty = false;
+    try {
+        static constexpr auto drain_timeout = std::chrono::seconds(30);
+        co_await _op_tracker.drain_bucket_all_shards(bucket, lowres_clock::now() + drain_timeout);
+        empty = co_await internal::is_bucket_empty(_proxy, old_bucket_info.id, old_bucket_info.shard_count);
+    } catch (...) {
+        blogger.error("error while draining and checking bucket[{}] id={} emptiness: {}",
+                bucket, old_bucket_info.id, std::current_exception());
+    }
+
+    // Phase 4: Delete bucket (only if drain + check succeeded and empty), or restore to active.
+    bool applied = co_await internal::finalize_delete_bucket(
+            _proxy, bucket, old_bucket_info.id, /*is_delete=*/empty, _ssg);
+    if (!empty) {
+        co_return make_error_result(
+            reply::status_type::conflict,
+            "BucketNotEmpty",
+            "The bucket you tried to delete is not empty.");
+    }
+    if (!applied) {
+        co_return make_error_result(
+            reply::status_type::conflict,
+            "OperationAborted",
+            "A conflicting conditional operation is currently in progress against this resource.");
+    }
+    blogger.debug("deleted bucket[{}] id={}", bucket, old_bucket_info.id);
+    s3_op_handle_result res;
+    res.status = reply::status_type::no_content;
+    co_return res;
 }
 
 future<s3_op_handle_result>
@@ -261,11 +337,10 @@ bucket_handler::handle_list_objects(const s3_req_state& req_state, bool is_v2) {
     try {
         list_res = co_await internal::list_objects(_proxy, db_query);
     } catch (const data_dictionary::no_such_column_family&) {
-        blogger.debug("{} bucket[{}] failed: s3.object_metadata schema not found", op_name, bucket);
         co_return make_error_result(
             reply::status_type::internal_server_error,
             "InternalError",
-            "Object metadata table is not available.");
+            format("{} bucket[{}] failed: s3.object_metadata schema not found", op_name, bucket));
     }
 
     blogger.debug("{} bucket[{}] completed: key_count={}, is_truncated={}",

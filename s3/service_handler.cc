@@ -31,11 +31,10 @@ service_handler::handle_list_buckets(const s3_req_state& req_state) {
     try {
         buckets = co_await internal::list_buckets(_proxy);
     } catch (...) {
-        slogger.warn("list_buckets failed: {}", std::current_exception());
         co_return make_error_result(
             reply::status_type::internal_server_error,
             "InternalError",
-            "Failed to list buckets.");
+            ::format("Failed to list buckets, err:", std::current_exception()));
     }
 
     s3_op_handle_result res;

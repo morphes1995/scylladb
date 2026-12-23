@@ -151,11 +151,10 @@ object_handler::handle_object_put(s3_req_state& req_state) {
                 apply_live_cell(s, row, bytes("inlined"), now, boolean_type->decompose(true));
             });
     } catch (...) {
-        ologger.error("put object {}/{} failed: {}", bucket, object, std::current_exception());
         co_return make_error_result(
             reply::status_type::internal_server_error,
             "InternalError",
-            "Failed to write object metadata.");
+            ::format("put object {}/{} failed: {}", bucket, object, std::current_exception()));
     }
 
     s3_op_handle_result res;

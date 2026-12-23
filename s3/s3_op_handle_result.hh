@@ -31,7 +31,7 @@ inline s3_op_handle_result make_error_result(
         http::reply::status_type status,
         std::string_view code,
         std::string_view message) {
-    s3_error_logger().debug("s3 error status={}, code={}, message={}", status, code, message);
+    s3_error_logger().error("s3 error status={}, code={}, message={}", status, code, message);
     s3_op_handle_result res;
     res.status = status;
     return res;

@@ -75,6 +75,7 @@ protected:
 
 private:
     future<s3_op_handle_result> handle_create_bucket(const s3_req_state& req_state);
+    future<s3_op_handle_result> handle_delete_bucket(const s3_req_state& req_state);
     future<s3_op_handle_result> handle_head_bucket(const s3_req_state& req_state);
     future<s3_op_handle_result> handle_get_bucket_location(const s3_req_state& req_state);
     future<s3_op_handle_result> handle_list_objects(const s3_req_state& req_state, bool is_v2);

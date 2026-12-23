@@ -24,6 +24,7 @@
 #include "gc_clock.hh"
 #include "log.hh"
 #include "mutation/mutation.hh"
+#include "mutation/tombstone.hh"
 #include "query-request.hh"
 #include "query-result-reader.hh"
 #include "replica/database.hh"
@@ -34,6 +35,7 @@
 #include "service/query_state.hh"
 #include "service/storage_proxy.hh"
 #include "types/types.hh"
+#include "utils/assert.hh"
 
 namespace s3::internal {
 
@@ -179,18 +181,78 @@ future<std::vector<bucket_info>> list_buckets(service::storage_proxy& proxy) {
     std::vector<bucket_info> buckets;
     buckets.reserve(rs->size());
     for (const auto& row : rs->rows()) {
-        bucket_info info = parse_bucket_row(row, *selection);
-        if (info.status == bucket_status::active) {
-            buckets.push_back(std::move(info));
-        }
+        buckets.push_back(parse_bucket_row(row, *selection));
     }
     std::sort(buckets.begin(), buckets.end(), [] (const bucket_info& a, const bucket_info& b) {
         return a.name < b.name;
     });
-    blogger.debug("list_buckets returned {} active buckets", buckets.size());
+    blogger.debug("list_buckets returned {} buckets", buckets.size());
     co_return buckets;
 }
 
+
+template <typename Fn>
+static auto invoke_on_bucket_cas_shard(
+        service::storage_proxy& proxy,
+        const sstring& bucket,
+        std::optional<smp_service_group> ssg,
+        Fn&& fn) {
+    schema_ptr schema = get_bucket_metadata_schema(proxy);
+    partition_key pk = make_bucket_pk(bucket);
+    dht::decorated_key dk = dht::decorate_key(*schema, pk);
+    const unsigned target_shard = service::storage_proxy::cas_shard(*schema, dk.token());
+    if (target_shard == this_shard_id()) {
+        return fn(proxy);
+    }
+    if (ssg) {
+        // ssg provide per-pair cross-shard concurrency limiting and isolation
+        // when forwarding LWT cas() requests from the HTTP connection's shard to the bucket's owning shard
+        return proxy.container().invoke_on(target_shard, *ssg, std::forward<Fn>(fn));
+    }
+    return proxy.container().invoke_on(target_shard, std::forward<Fn>(fn));
+}
+
+static future<bool> execute_bucket_cas(
+        service::storage_proxy& proxy,
+        const schema_ptr& schema,
+        const partition_key& pk,
+        lw_shared_ptr<query::read_command> read_cmd,
+        shared_ptr<service::cas_request> cas_req) {
+    dht::decorated_key dk = dht::decorate_key(*schema, pk);
+    dht::partition_range_vector partition_ranges{dht::partition_range(dk)};
+
+    const auto& cfg = proxy.local_db().get_config();
+    auto now = service::storage_proxy::clock_type::now();
+    auto write_timeout = now + std::chrono::milliseconds(cfg.write_request_timeout_in_ms());
+    auto cas_timeout = now + std::chrono::milliseconds(cfg.cas_contention_timeout_in_ms());
+
+    return proxy.cas(
+        schema,
+        std::move(cas_req),
+        std::move(read_cmd),
+        std::move(partition_ranges),
+        service::storage_proxy::coordinator_query_options(
+            write_timeout, empty_service_permit(), service::client_state::for_internal_calls()),
+        db::consistency_level::LOCAL_SERIAL,
+        db::consistency_level::LOCAL_QUORUM,
+        write_timeout,
+        cas_timeout);
+}
+
+static lw_shared_ptr<query::read_command> make_bucket_cas_read_cmd(
+        service::storage_proxy& proxy,
+        const schema_ptr& schema,
+        shared_ptr<cql3::selection::selection>& selection_out) {
+    auto partition_slice = make_bucket_read_slice(schema, selection_out);
+    const auto max_result_size = proxy.get_max_result_size(partition_slice);
+    return ::make_lw_shared<query::read_command>(
+        schema->id(),
+        schema->version(),
+        std::move(partition_slice),
+        max_result_size,
+        query::tombstone_limit(proxy.get_tombstone_limit()),
+        query::row_limit(1));
+}
 
 class create_bucket_cas_request final : public service::cas_request {
     schema_ptr _schema;
@@ -263,29 +325,16 @@ public:
 
 static future<create_bucket_result> create_bucket_on_host_shard(
         service::storage_proxy& proxy,
-        const sstring& bucket,
-        const utils::UUID& bucket_id,
-        const sstring& owner,
-        const sstring& region,
+        sstring bucket,
+        utils::UUID bucket_id,
+        sstring owner,
+        sstring region,
         int32_t shard_count,
         int64_t creation_time) {
     schema_ptr schema = get_bucket_metadata_schema(proxy);
     partition_key pk = make_bucket_pk(bucket);
-    dht::decorated_key dk = dht::decorate_key(*schema, pk);
-    dht::partition_range_vector partition_ranges{dht::partition_range(dk)};
-
     shared_ptr<cql3::selection::selection> selection;
-    auto partition_slice = make_bucket_read_slice(schema, selection);
-    const auto max_result_size = proxy.get_max_result_size(partition_slice);
-
-    // used in prepare & read stage of LWT
-    auto read_cmd = ::make_lw_shared<query::read_command>(
-        schema->id(),
-        schema->version(),
-        std::move(partition_slice),
-        max_result_size,
-        query::tombstone_limit(proxy.get_tombstone_limit()),
-        query::row_limit(1));
+    auto read_cmd = make_bucket_cas_read_cmd(proxy, schema, selection);
 
     bucket_info target{
         .name = bucket,
@@ -298,24 +347,9 @@ static future<create_bucket_result> create_bucket_on_host_shard(
     };
 
     auto cas_req = seastar::make_shared<create_bucket_cas_request>(
-        schema, std::move(selection), std::move(pk), target);
+        schema, std::move(selection), pk, target);
 
-    const auto& cfg = proxy.local_db().get_config();
-    auto now = service::storage_proxy::clock_type::now();
-    auto write_timeout = now + std::chrono::milliseconds(cfg.write_request_timeout_in_ms());
-    auto cas_timeout = now + std::chrono::milliseconds(cfg.cas_contention_timeout_in_ms());
-
-    bool applied = co_await proxy.cas(
-        schema,
-        cas_req,
-        std::move(read_cmd),
-        std::move(partition_ranges),
-        service::storage_proxy::coordinator_query_options(
-            write_timeout, empty_service_permit(), service::client_state::for_internal_calls()),
-        db::consistency_level::LOCAL_SERIAL,
-        db::consistency_level::LOCAL_QUORUM,
-        write_timeout,
-        cas_timeout);
+    bool applied = co_await execute_bucket_cas(proxy, schema, pk, std::move(read_cmd), cas_req);
 
     if (applied) {
         blogger.debug("created bucket[{}] id={} owner={} region={}", bucket, bucket_id, owner, region);
@@ -351,28 +385,206 @@ future<create_bucket_result> create_bucket(
         const sstring& region,
         int32_t shard_count,
         std::optional<smp_service_group> ssg) {
-    schema_ptr schema = get_bucket_metadata_schema(proxy);
-    partition_key pk = make_bucket_pk(bucket);
-    dht::decorated_key dk = dht::decorate_key(*schema, pk);
-    const unsigned target_shard = service::storage_proxy::cas_shard(*schema, dk.token());
     const utils::UUID bucket_id = utils::make_random_uuid();
     const int64_t creation_time = object_version_clock::now();
+    return invoke_on_bucket_cas_shard(
+        proxy, bucket, ssg,
+        [bucket, bucket_id, owner, region, shard_count, creation_time] (service::storage_proxy& local_proxy) {
+            return create_bucket_on_host_shard(
+                local_proxy, bucket, bucket_id, owner, region, shard_count, creation_time);
+        });
+}
 
-    if (target_shard == this_shard_id()) {
-        co_return co_await create_bucket_on_host_shard(
-            proxy, bucket, bucket_id, owner, region, shard_count, creation_time);
+class mark_bucket_deleting_cas_request final : public service::cas_request {
+    schema_ptr _schema;
+    shared_ptr<cql3::selection::selection> _selection;
+    partition_key _pk;
+    sstring _bucket;
+    sstring _owner;
+
+    std::optional<mark_bucket_deleting_status> _status;
+    std::optional<bucket_info> _existing_info;
+
+public:
+    mark_bucket_deleting_cas_request(
+            schema_ptr schema,
+            shared_ptr<cql3::selection::selection> selection,
+            partition_key pk,
+            sstring bucket,
+            sstring owner)
+        : _schema(std::move(schema))
+        , _selection(std::move(selection))
+        , _pk(std::move(pk))
+        , _bucket(std::move(bucket))
+        , _owner(std::move(owner)) {}
+
+    std::optional<mutation> apply(
+            foreign_ptr<lw_shared_ptr<query::result>> qr,
+            const query::partition_slice& slice,
+            api::timestamp_type ts) override {
+        // apply() may be invoked multiple times under Paxos contention.
+        _status.reset();
+        _existing_info.reset();
+
+        cql3::selection::result_set_builder builder(*_selection, gc_clock::now());
+        query::result_view::consume(*qr, slice,
+            cql3::selection::result_set_builder::visitor(builder, *_schema, *_selection));
+
+        auto result_set = builder.build();
+        if (result_set->empty()) {
+            // bucket not found
+            _status = mark_bucket_deleting_status::not_found;
+            return std::nullopt;
+        }
+        bucket_info existing = parse_bucket_row(*result_set->rows().begin(), *_selection, _bucket);
+        if (existing.status != bucket_status::active) {
+            // bucket is already deleting
+            _status = mark_bucket_deleting_status::not_found;
+            return std::nullopt;
+        }
+        if (!_owner.empty() && existing.owner != _owner) {
+            // only bucket owner can delete
+            _status = mark_bucket_deleting_status::access_denied;
+            return std::nullopt;
+        }
+
+        _status = mark_bucket_deleting_status::ok;
+        _existing_info = std::move(existing);
+        mutation m(_schema, _pk);
+        auto& row = m.partition().clustered_row(*_schema, clustering_key::make_empty());
+        if (const column_definition* cdef = _schema->get_column_definition(to_bytes("status"))) {
+            row.cells().apply(*cdef, atomic_cell::make_live(
+                *cdef->type, ts, short_type->decompose(static_cast<int16_t>(bucket_status::deleting))));
+        }
+        // mutation used to update bucket status to deleting
+        return m;
     }
 
-    auto invoke_fn = [bucket, bucket_id, owner, region, shard_count, creation_time] (service::storage_proxy& local_proxy) {
-        return create_bucket_on_host_shard(
-            local_proxy, bucket, bucket_id, owner, region, shard_count, creation_time);
-    };
-    if (ssg) {
-        // ssg provide per-pair cross-shard concurrency limiting and isolation
-        // when forwarding LWT cas() requests from the HTTP connection's shard to the bucket's owning shard
-        co_return co_await proxy.container().invoke_on(target_shard, *ssg, std::move(invoke_fn));
+    std::optional<mark_bucket_deleting_status> status() const noexcept { return _status; }
+    std::optional<bucket_info> take_existing_info() noexcept { return std::move(_existing_info); }
+};
+
+static future<mark_bucket_deleting_result> mark_bucket_deleting_on_host_shard(
+        service::storage_proxy& proxy,
+        sstring bucket,
+        sstring owner) {
+    schema_ptr schema = get_bucket_metadata_schema(proxy);
+    partition_key pk = make_bucket_pk(bucket);
+    shared_ptr<cql3::selection::selection> selection;
+    auto read_cmd = make_bucket_cas_read_cmd(proxy, schema, selection);
+    auto cas_req = seastar::make_shared<mark_bucket_deleting_cas_request>(
+        schema, std::move(selection), pk, bucket, owner);
+
+    bool applied = co_await execute_bucket_cas(proxy, schema, pk, std::move(read_cmd), cas_req);
+    const auto status = *cas_req->status();
+    if (status == mark_bucket_deleting_status::ok) {
+        SCYLLA_ASSERT(applied);
+        auto existing_info = cas_req->take_existing_info();
+        blogger.debug("marked bucket[{}] id={} status=deleting successfully", bucket, existing_info->id);
+        co_return mark_bucket_deleting_result{
+            .status = status,
+            // return existing bucket info , in case of callback
+            .old_bucket_info = std::move(existing_info),
+        };
     }
-    co_return co_await proxy.container().invoke_on(target_shard, std::move(invoke_fn));
+
+    SCYLLA_ASSERT(!applied); // condition not match
+    co_return mark_bucket_deleting_result{.status = status};
+}
+
+future<mark_bucket_deleting_result> mark_bucket_deleting(
+        service::storage_proxy& proxy,
+        const sstring& bucket,
+        const sstring& owner,
+        std::optional<smp_service_group> ssg) {
+    return invoke_on_bucket_cas_shard(
+        proxy, bucket, ssg,
+        [bucket, owner] (service::storage_proxy& local_proxy) {
+            return mark_bucket_deleting_on_host_shard(local_proxy, bucket, owner);
+        });
+}
+
+
+class finalize_bucket_cas_request final : public service::cas_request {
+    schema_ptr _schema;
+    shared_ptr<cql3::selection::selection> _selection;
+    partition_key _pk;
+    utils::UUID _expected_id;
+    bool _is_delete; // true deletes the bucket row; false restores status to active
+
+public:
+    finalize_bucket_cas_request(
+            schema_ptr schema,
+            shared_ptr<cql3::selection::selection> selection,
+            partition_key pk,
+            utils::UUID expected_id,
+            bool is_delete)
+        : _schema(std::move(schema))
+        , _selection(std::move(selection))
+        , _pk(std::move(pk))
+        , _expected_id(expected_id)
+        , _is_delete(is_delete) {}
+
+    std::optional<mutation> apply(
+            foreign_ptr<lw_shared_ptr<query::result>> qr,
+            const query::partition_slice& slice,
+            api::timestamp_type ts) override {
+        cql3::selection::result_set_builder builder(*_selection, gc_clock::now());
+        query::result_view::consume(
+            *qr,
+            slice,
+            cql3::selection::result_set_builder::visitor(builder, *_schema, *_selection));
+
+        auto result_set = builder.build();
+        if (result_set->empty()) {
+            return std::nullopt;
+        }
+        bucket_info existing = parse_bucket_row(*result_set->rows().begin(), *_selection);
+        if (existing.id != _expected_id || existing.status != bucket_status::deleting) {
+            return std::nullopt;
+        }
+
+        mutation m(_schema, _pk);
+        if (_is_delete) {
+            // delete bucket row
+            m.partition().apply(tombstone(ts, gc_clock::now()));
+        } else {
+            // restore bucket status to active
+            auto& row = m.partition().clustered_row(*_schema, clustering_key::make_empty());
+            if (const column_definition* cdef = _schema->get_column_definition(to_bytes("status"))) {
+                row.cells().apply(*cdef, atomic_cell::make_live(
+                    *cdef->type, ts, short_type->decompose(static_cast<int16_t>(bucket_status::active))));
+            }
+        }
+        return m;
+    }
+};
+
+static future<bool> finalize_bucket_cas_on_host_shard(
+        service::storage_proxy& proxy,
+        sstring bucket,
+        utils::UUID bucket_id,
+        bool is_delete) {
+    schema_ptr schema = get_bucket_metadata_schema(proxy);
+    partition_key pk = make_bucket_pk(bucket);
+    shared_ptr<cql3::selection::selection> selection;
+    auto read_cmd = make_bucket_cas_read_cmd(proxy, schema, selection);
+    auto cas_req = seastar::make_shared<finalize_bucket_cas_request>(
+        schema, std::move(selection), pk, bucket_id, is_delete);
+    co_return co_await execute_bucket_cas(proxy, schema, pk, std::move(read_cmd), std::move(cas_req));
+}
+
+future<bool> finalize_delete_bucket(
+        service::storage_proxy& proxy,
+        const sstring& bucket,
+        const utils::UUID& bucket_id,
+        bool is_delete,
+        std::optional<smp_service_group> ssg) {
+    return invoke_on_bucket_cas_shard(
+        proxy, bucket, ssg,
+        [bucket, bucket_id, is_delete] (service::storage_proxy& local_proxy) {
+            return finalize_bucket_cas_on_host_shard(local_proxy, bucket, bucket_id, is_delete);
+        });
 }
 
 } // namespace s3::internal

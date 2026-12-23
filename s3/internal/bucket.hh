@@ -51,7 +51,7 @@ seastar::future<std::optional<bucket_info>> get_bucket(
     service::storage_proxy& proxy,
     const seastar::sstring& bucket);
 
-// Lists all active buckets from s3.bucket_metadata sorted lexicographically by name.
+// Lists all buckets (including deleting buckets) from s3.bucket_metadata sorted lexicographically by name.
 seastar::future<std::vector<bucket_info>> list_buckets(service::storage_proxy& proxy);
 
 // Atomically creates a bucket using LWT (storage_proxy::cas) if it does not already exist.
@@ -62,6 +62,36 @@ seastar::future<create_bucket_result> create_bucket(
     const seastar::sstring& owner,
     const seastar::sstring& region,
     int32_t shard_count,
+    std::optional<seastar::smp_service_group> ssg = std::nullopt);
+
+enum class mark_bucket_deleting_status {
+    ok,
+    not_found,
+    access_denied,
+};
+
+struct mark_bucket_deleting_result {
+    mark_bucket_deleting_status status;
+    std::optional<bucket_info> old_bucket_info;
+};
+
+// Atomically transitions a bucket from `active` to `deleting` using LWT if it exists,
+// is currently `active`, and is owned by `owner`.
+seastar::future<mark_bucket_deleting_result> mark_bucket_deleting(
+    service::storage_proxy& proxy,
+    const seastar::sstring& bucket,
+    const seastar::sstring& owner,
+    std::optional<seastar::smp_service_group> ssg = std::nullopt);
+
+// Atomically finalizes a bucket currently in `deleting` state using LWT,
+// guarded by `bucket_id` and `status == deleting`.
+// When `is_delete` is true, deletes the bucket row from s3.bucket_metadata;
+// when `is_delete` is false, restores status back to `active`.
+seastar::future<bool> finalize_delete_bucket(
+    service::storage_proxy& proxy,
+    const seastar::sstring& bucket,
+    const utils::UUID& bucket_id,
+    bool is_delete,
     std::optional<seastar::smp_service_group> ssg = std::nullopt);
 
 } // namespace s3::internal

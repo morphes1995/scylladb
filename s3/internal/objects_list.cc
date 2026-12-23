@@ -322,23 +322,32 @@ static future<shard_result_ptr> list_bucket_shards_on_core(
     co_return make_foreign(std::make_unique<std::vector<list_entry>>(std::move(sorted)));
 }
 
+static std::vector<std::vector<int32_t>> group_bucket_shards_by_cpu(
+        service::storage_proxy& proxy,
+        const schema_ptr& schema,
+        const utils::UUID& bucket_id,
+        int32_t shard_count) {
+    SCYLLA_ASSERT(shard_count > 0);
+    auto erm = proxy.local_db().find_column_family(schema->id()).get_effective_replication_map();
+    const auto& sharder = erm->get_sharder(*schema);
+    std::vector<std::vector<int32_t>> per_cpu_bucket_shards(smp::count);
+    for (int32_t bs = 0; bs < shard_count; ++bs) {
+        partition_key pk = make_bucket_shard_pk(bucket_id, bs);
+        dht::decorated_key dk = dht::decorate_key(*schema, pk);
+        unsigned cpu_shard = sharder.shard_for_reads(dk.token());
+        per_cpu_bucket_shards[cpu_shard].push_back(bs);
+    }
+    return per_cpu_bucket_shards;
+}
+
 future<list_objects_result> list_objects(
         service::storage_proxy& proxy,
         const list_objects_query& query) {
     schema_ptr schema = get_object_metadata_schema(proxy);
 
     // Group the bucket shards by the Seastar CPU shard owning their partition token.
-    SCYLLA_ASSERT(query.shard_count > 0);
     const int32_t shard_count = query.shard_count;
-    auto erm = proxy.local_db().find_column_family(schema->id()).get_effective_replication_map();
-    const auto& sharder = erm->get_sharder(*schema);
-    std::vector<std::vector<int32_t>> per_cpu_bucket_shards(smp::count);
-    for (int32_t bs = 0; bs < shard_count; ++bs) {
-        partition_key pk = make_bucket_shard_pk(query.bucket_id, bs);
-        dht::decorated_key dk = dht::decorate_key(*schema, pk);
-        unsigned cpu_shard = sharder.shard_for_reads(dk.token());
-        per_cpu_bucket_shards[cpu_shard].push_back(bs);
-    }
+    auto per_cpu_bucket_shards = group_bucket_shards_by_cpu(proxy, schema, query.bucket_id, shard_count);
 
     // Look ahead one extra entry to determine `is_truncated`.
     const size_t target_limit = static_cast<size_t>(query.max_keys) + 1;
@@ -421,6 +430,100 @@ future<list_objects_result> list_objects(
     logger.debug("list_objects bucket[{}] merged: key_count={}, is_truncated={}",
             query.bucket, result.entries.size(), result.is_truncated);
     co_return result;
+}
+
+static future<bool> shard_has_any_object(
+        service::storage_proxy& local_proxy,
+        utils::UUID bucket_id,
+        std::vector<int32_t> bs_list) {
+    schema_ptr schema = get_object_metadata_schema(local_proxy);
+    // so select the small always-present `size` column to reliably detect live object rows without reading `payload`.
+    const column_definition* size_col = schema->get_column_definition(to_bytes("size"));
+    SCYLLA_ASSERT(size_col != nullptr);
+    query::column_id_vector column_ids{size_col->id};
+    auto slice_opts = query::partition_slice::option_set::of<query::partition_slice::option::send_clustering_key>();
+
+    bool found = false;
+    co_await seastar::max_concurrent_for_each(
+            bs_list,
+            max_concurrent_bucket_shards_per_core,
+            [&] (int32_t bs) -> future<> {
+        if (found) {
+            // live object row already founded in other bucket shard. no need to query
+            co_return;
+        }
+        partition_key pk = make_bucket_shard_pk(bucket_id, bs);
+        dht::decorated_key dk = dht::decorate_key(*schema, pk);
+        std::vector<query::clustering_range> ck_bounds{
+            query::clustering_range::make_open_ended_both_sides()
+        };
+        auto partition_slice = query::partition_slice(
+            std::move(ck_bounds), {}, column_ids, slice_opts);
+        auto command = ::make_lw_shared<query::read_command>(
+            schema->id(),
+            schema->version(),
+            partition_slice,
+            local_proxy.get_max_result_size(partition_slice),
+            query::tombstone_limit(local_proxy.get_tombstone_limit()),
+            query::row_limit(1));
+
+        auto qr = co_await local_proxy.query(
+            schema,
+            std::move(command),
+            dht::partition_range_vector{dht::partition_range(dk)},
+            db::consistency_level::LOCAL_QUORUM,
+            service::storage_proxy::coordinator_query_options(
+                db::no_timeout, empty_service_permit(), service::client_state::for_internal_calls()));
+
+        if (found) {
+            // live object row already founded in other bucket shard. no need to parse query result
+            co_return;
+        }
+
+        struct exists_visitor {
+            bool& found;
+            void accept_new_partition(const partition_key&, uint64_t) {}
+            void accept_new_partition(uint64_t) {}
+            void accept_partition_end(const query::result_row_view&) {}
+            void accept_new_row(const query::result_row_view&, const query::result_row_view&) { found = true; }
+            void accept_new_row(const clustering_key&, const query::result_row_view&, const query::result_row_view&) { found = true; }
+        };
+        exists_visitor visitor{found};
+        query::result_view::consume(*qr.query_result, partition_slice, visitor);
+    });
+    co_return found;
+}
+
+future<bool> is_bucket_empty(
+        service::storage_proxy& proxy,
+        const utils::UUID& bucket_id,
+        int32_t shard_count) {
+    schema_ptr schema = get_object_metadata_schema(proxy);
+    auto per_cpu_bucket_shards = group_bucket_shards_by_cpu(proxy, schema, bucket_id, shard_count);
+
+    std::vector<unsigned> effective_shards;
+    effective_shards.reserve(smp::count);
+    for (unsigned s = 0; s < smp::count; ++s) {
+        if (!per_cpu_bucket_shards[s].empty()) {
+            effective_shards.push_back(s);
+        }
+    }
+
+    bool any_object = false;
+    auto& proxy_sharded = proxy.container();
+    co_await seastar::coroutine::parallel_for_each(effective_shards, [&] (unsigned cpu_shard) -> future<> {
+        auto bs_list = std::move(per_cpu_bucket_shards[cpu_shard]);
+        bool shard_found = co_await proxy_sharded.invoke_on(
+                cpu_shard,
+                [bucket_id, bs_list = std::move(bs_list)] (service::storage_proxy& local_proxy) mutable {
+            return shard_has_any_object(local_proxy, bucket_id, std::move(bs_list));
+        });
+        if (shard_found) {
+            any_object = true;
+        }
+    });
+    logger.debug("is_bucket_empty bucket_id={} empty={}", bucket_id, !any_object);
+    co_return !any_object;
 }
 
 } // namespace s3::internal

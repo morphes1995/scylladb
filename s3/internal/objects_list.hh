@@ -53,4 +53,11 @@ seastar::future<list_objects_result> list_objects(
         service::storage_proxy& proxy,
         const list_objects_query& query);
 
+// Checks whether a bucket has no live object rows across all bucket shards at LOCAL_QUORUM.
+// Short-circuits per CPU shard as soon as any live object row is found.
+seastar::future<bool> is_bucket_empty(
+        service::storage_proxy& proxy,
+        const utils::UUID& bucket_id,
+        int32_t shard_count);
+
 } // namespace s3::internal

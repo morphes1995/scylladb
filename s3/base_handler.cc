@@ -23,12 +23,11 @@ base_handler::operator()(s3_req_state&& req_state) {
             res = co_await do_handle(req_state);
         }
     } catch (...) {
-        base_logger.error("unhandled exception handling method={}, bucket={}, object={}: {}",
-                req_state.method, req_state.bucket, req_state.object, std::current_exception());
         res = make_error_result(
             reply::status_type::internal_server_error,
             "InternalError",
-            "Internal server error.");
+            format("unhandled exception handling method={}, bucket={}, object={}: {}",
+                req_state.method, req_state.bucket, req_state.object, std::current_exception()));
     }
     co_await post_handle(req_state, res);
     co_return res;
@@ -54,8 +53,6 @@ base_handler::pre_handle(s3_req_state& req_state) {
                     bucket_write ? _op_tracker.bucket_in_flight_write_count(req_state.bucket) : 0);
             break;
         case op_enter_status::server_shutting_down: {
-            base_logger.debug("s3 server is shutting down, reject op={} bucket={} object={}",
-                    req_state.method, req_state.bucket, req_state.object);
             auto err = make_error_result(
                 http::reply::status_type::service_unavailable,
                 "ServiceUnavailable",
@@ -64,8 +61,6 @@ base_handler::pre_handle(s3_req_state& req_state) {
             co_return err;
         }
         case op_enter_status::bucket_draining:
-            base_logger.debug("bucket {} is in drain mode, reject write op={} object={}",
-                    req_state.bucket, req_state.method, req_state.object);
             co_return make_error_result(
                 http::reply::status_type::forbidden,
                 "Operation not allowed",
@@ -78,7 +73,7 @@ base_handler::pre_handle(s3_req_state& req_state) {
 
     if (needs_bucket_check(req_state)) {
         internal::bucket_info info;
-        if (auto bucket_err = co_await get_bucket_info(req_state.bucket, &info)) {
+        if (auto bucket_err = co_await get_bucket_info(req_state.bucket, kind == op_kind::write, &info)) {
             co_return bucket_err;
         }
         req_state.bucket_info = std::move(info);
@@ -117,23 +112,29 @@ base_handler::check_bucket_acl(const s3_req_state& req_state) {
 }
 
 future<std::optional<s3_op_handle_result>>
-base_handler::get_bucket_info(const sstring& bucket, internal::bucket_info* info_out) {
+base_handler::get_bucket_info(const sstring& bucket, bool is_write, internal::bucket_info* info_out) {
     std::optional<internal::bucket_info> bucket_opt;
     try {
         bucket_opt = co_await internal::get_bucket(_proxy, bucket);
     } catch (...) {
-        base_logger.error("bucket[{}] check failed: {}", bucket, std::current_exception());
         co_return make_error_result(
             reply::status_type::internal_server_error,
             "InternalError",
             "Failed to check bucket metadata.");
     }
 
-    if (!bucket_opt || bucket_opt->status != internal::bucket_status::active) {
+    if (!bucket_opt) {
         co_return make_error_result(
             http::reply::status_type::not_found,
             "NoSuchBucket",
             ::format("The specified bucket {} does not exist", bucket));
+    }
+
+    if (is_write && bucket_opt->status != internal::bucket_status::active) {
+        co_return make_error_result(
+            http::reply::status_type::forbidden,
+            "Operation not allowed",
+            ::format("Write operation on deleting bucket {} is not allowed", bucket));
     }
 
     if (info_out) {

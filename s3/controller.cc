@@ -9,6 +9,7 @@
 #include "controller.hh"
 #include "db/config.hh"
 #include "gms/gossiper.hh"
+#include "s3/bucket_cache.hh"
 #include "s3/op_tracker.hh"
 #include "s3/internal/schema.hh"
 #include "service/migration_manager.hh"
@@ -74,7 +75,8 @@ future<> controller::start_server() {
         net::inet_address addr = utils::resolve(_config.s3_address, std::nullopt).get();
 
         _op_tracker.start().get();
-        _server.start(std::ref(_proxy), std::ref(_sl_controller), std::ref(_op_tracker), *_ssg).get();
+        _bucket_cache.start(std::ref(_proxy)).get();
+        _server.start(std::ref(_proxy), std::ref(_sl_controller), std::ref(_op_tracker), std::ref(_bucket_cache), *_ssg).get();
 
         // Note: from this point on, if start_server() throws for any reason,
         // it must first call stop_server() to stop the executor and server
@@ -117,6 +119,7 @@ future<> controller::stop_server() {
             logger.warn("Timed out waiting for in-flight S3 operations to drain; forcing HTTP connections to close");
         }
         _server.stop().get();
+        _bucket_cache.stop().get();
         _op_tracker.stop().get();
         _listen_addresses.clear();
         destroy_smp_service_group(_ssg.value()).get();

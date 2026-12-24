@@ -115,7 +115,7 @@ future<std::optional<s3_op_handle_result>>
 base_handler::get_bucket_info(const sstring& bucket, bool is_write, internal::bucket_info* info_out) {
     std::optional<internal::bucket_info> bucket_opt;
     try {
-        bucket_opt = co_await internal::get_bucket(_proxy, bucket);
+        bucket_opt = co_await _bucket_cache.get(bucket);
     } catch (...) {
         co_return make_error_result(
             reply::status_type::internal_server_error,

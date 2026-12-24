@@ -29,6 +29,7 @@ namespace s3 {
 
 using namespace seastar;
 
+class bucket_cache;
 class op_tracker;
 class server;
 
@@ -40,6 +41,7 @@ class controller : public protocol_server {
     const db::config& _config;
     std::vector<socket_address> _listen_addresses;
     sharded<op_tracker> _op_tracker;
+    sharded<bucket_cache> _bucket_cache;
     sharded<server> _server;
     std::optional<smp_service_group> _ssg;
 

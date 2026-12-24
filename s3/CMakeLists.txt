@@ -5,6 +5,7 @@ target_sources(s3
   PRIVATE
     api_router.cc
     base_handler.cc
+    bucket_cache.cc
     bucket_handler.cc
     controller.cc
     internal/bucket.cc

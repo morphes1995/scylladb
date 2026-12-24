@@ -6,6 +6,7 @@
 #include <seastar/http/httpd.hh>
 #include <string_view>
 #include "log.hh"
+#include "s3/bucket_cache.hh"
 #include "s3/internal/bucket.hh"
 #include "s3/op_tracker.hh"
 #include "s3_op_handle_result.hh"
@@ -43,6 +44,7 @@ class s3_api_router : public handler_base {
     service::storage_proxy& _proxy;
     [[maybe_unused]]qos::service_level_controller& _sl_controller;
     op_tracker& _op_tracker;
+    bucket_cache& _bucket_cache;
     std::optional<seastar::smp_service_group> _ssg;
 
 private:
@@ -53,10 +55,12 @@ public:
     s3_api_router(service::storage_proxy& proxy,
                    qos::service_level_controller& sl_controller,
                    op_tracker& op_tracker,
+                   bucket_cache& cache,
                    std::optional<seastar::smp_service_group> ssg = std::nullopt)
     :_proxy(proxy)
     , _sl_controller(sl_controller)
     , _op_tracker(op_tracker)
+    , _bucket_cache(cache)
     , _ssg(ssg)
     {}
 

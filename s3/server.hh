@@ -17,6 +17,7 @@
 
 namespace s3 {
 
+class bucket_cache;
 class op_tracker;
 
 class server {
@@ -25,6 +26,7 @@ class server {
     service::storage_proxy& _proxy;
     qos::service_level_controller& _sl_controller;
     op_tracker& _op_tracker;
+    bucket_cache& _bucket_cache;
     std::optional<seastar::smp_service_group> _ssg;
     utils::small_vector<std::reference_wrapper<seastar::httpd::http_server>, 2> _enabled_servers;
     seastar::gate _pending_requests;
@@ -33,6 +35,7 @@ public:
     server(service::storage_proxy& proxy,
            qos::service_level_controller& sl_controller,
            op_tracker& op_tracker,
+           bucket_cache& cache,
            std::optional<seastar::smp_service_group> ssg = std::nullopt);
 
     future<> init(net::inet_address addr, std::optional<uint16_t> port);

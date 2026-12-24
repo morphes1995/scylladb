@@ -424,6 +424,9 @@ public:
     named_value<uint16_t> s3_http_port;
     named_value<sstring> s3_address;
     named_value<string_map> s3_keyspace_replication_strategy_options;
+    named_value<uint32_t> s3_bucket_cache_expiry_in_ms;
+    named_value<uint32_t> s3_bucket_cache_refresh_in_ms;
+    named_value<uint32_t> s3_bucket_cache_max_entries;
 
     named_value<uint32_t> blob_size_mb;
     // sync write blob options

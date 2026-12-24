@@ -21,9 +21,11 @@ public:
     explicit base_handler(
             service::storage_proxy& proxy,
             op_tracker& op_tracker,
+            bucket_cache& cache,
             std::optional<seastar::smp_service_group> ssg = std::nullopt)
         : _proxy(proxy)
         , _op_tracker(op_tracker)
+        , _bucket_cache(cache)
         , _ssg(ssg) {}
     virtual ~base_handler() = default;
 
@@ -33,6 +35,7 @@ public:
 protected:
     service::storage_proxy& _proxy;
     op_tracker& _op_tracker;
+    bucket_cache& _bucket_cache;
     std::optional<seastar::smp_service_group> _ssg;
 
     // Pre-execution callback: operation tracking, auth, bucket existence, and ACL/policy checks.

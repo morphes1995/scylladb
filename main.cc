@@ -2172,6 +2172,11 @@ To start the scylla server proper, simply invoke as: scylla server (or just scyl
                 ss.local().register_protocol_server(s3_ctl, enabled).get();
             }
 
+            api::set_server_s3_admin(ctx, s3_ctl).get();
+            auto stop_s3_admin_api = defer_verbose_shutdown("s3 admin API", [&ctx] {
+                api::unset_server_s3_admin(ctx).get();
+            });
+
             if (bool enabled = cfg->redis_port() || cfg->redis_ssl_port()) {
                 ss.local().register_protocol_server(redis_ctl, enabled).get();
             }
@@ -2246,6 +2251,7 @@ int main(int ac, char** av) {
         {"types", tools::scylla_types_main, "a command-line tool to examine values belonging to scylla types"},
         {"sstable", tools::scylla_sstable_main, "a multifunctional command-line tool to examine the content of sstables"},
         {"nodetool", tools::scylla_nodetool_main, "a command-line tool to administer local or remote ScyllaDB nodes"},
+        {"s3", tools::scylla_s3_main, "a command-line tool to administer S3 users and resources"},
         {"perf-fast-forward", perf::scylla_fast_forward_main, "run performance tests by fast forwarding the reader on this server"},
         {"perf-row-cache-update", perf::scylla_row_cache_update_main, "run performance tests by updating row cache on this server"},
         {"perf-tablets", perf::scylla_tablets_main, "run performance tests of tablet metadata management"},

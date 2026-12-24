@@ -1,0 +1,80 @@
+{
+  "apiVersion": "0.0.1",
+  "swaggerVersion": "1.2",
+  "basePath": "{{Protocol}}://{{Host}}",
+  "resourcePath": "/s3_admin",
+  "produces": [
+    "application/json"
+  ],
+  "apis": [
+    {
+      "path": "/s3_admin/users",
+      "operations": [
+        {
+          "method": "GET",
+          "summary": "List all S3 users",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "nickname": "list_users",
+          "produces": [
+            "application/json"
+          ],
+          "parameters": []
+        }
+      ]
+    },
+    {
+      "path": "/s3_admin/users/{uid}",
+      "operations": [
+        {
+          "method": "POST",
+          "summary": "Create a new S3 user",
+          "type": "string",
+          "nickname": "create_user",
+          "produces": [
+            "application/json"
+          ],
+          "parameters": [
+            {
+              "name": "uid",
+              "description": "Unique user ID (S3 AccessKeyId)",
+              "required": true,
+              "allowMultiple": false,
+              "type": "string",
+              "paramType": "path"
+            },
+            {
+              "name": "body",
+              "description": "Optional JSON object with secret_key, display_name, email, role, max_buckets",
+              "required": false,
+              "allowMultiple": false,
+              "type": "dict",
+              "paramType": "body"
+            }
+          ]
+        },
+        {
+          "method": "GET",
+          "summary": "Get S3 user metadata",
+          "type": "string",
+          "nickname": "get_user",
+          "produces": [
+            "application/json"
+          ],
+          "parameters": [
+            {
+              "name": "uid",
+              "description": "Unique user ID (S3 AccessKeyId)",
+              "required": true,
+              "allowMultiple": false,
+              "type": "string",
+              "paramType": "path"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

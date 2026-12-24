@@ -22,7 +22,6 @@ op_enter_status op_tracker::try_enter(op_kind kind, op_guard& guard) noexcept {
     if (_shutting_down) {
         return op_enter_status::server_shutting_down;
     }
-    guard.release();
     if (kind == op_kind::read) {
         ++_in_flight_reads;
     } else {
@@ -42,7 +41,6 @@ op_enter_status op_tracker::try_enter_bucket_write(const sstring& bucket, op_gua
     } else if (it->second.draining) {
         return op_enter_status::bucket_draining;
     }
-    guard.release();
     ++it->second.in_flight;
     ++_in_flight_writes;
     guard = op_guard(*this, op_kind::write, bucket);

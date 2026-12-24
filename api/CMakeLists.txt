@@ -17,6 +17,7 @@ set(swagger_files
   api-doc/messaging_service.json
   api-doc/metrics.json
   api-doc/raft.json
+  api-doc/s3_admin.json
   api-doc/storage_proxy.json
   api-doc/storage_service.json
   api-doc/stream_manager.json
@@ -57,6 +58,7 @@ target_sources(api
     lsa.cc
     messaging_service.cc
     raft.cc
+    s3_admin.cc
     storage_proxy.cc
     storage_service.cc
     stream_manager.cc

@@ -30,9 +30,12 @@ inline constexpr auto OBJECT_METADATA_TABLE = "object_metadata";
 inline constexpr auto OBJECT_META_TABLE_COMMENT = "s3_object_meta_table";
 inline constexpr auto BUCKET_METADATA_TABLE = "bucket_metadata";
 inline constexpr auto BUCKET_META_TABLE_COMMENT = "s3_bucket_meta_table";
+inline constexpr auto USER_METADATA_TABLE = "user_metadata";
+inline constexpr auto USER_META_TABLE_COMMENT = "s3_user_meta_table";
 
 schema_ptr object_metadata_schema();
 schema_ptr bucket_metadata_schema();
+schema_ptr user_metadata_schema();
 seastar::future<> maybe_create_keyspace(
         seastar::sharded<service::storage_proxy>& proxy,
         data_dictionary::database db,

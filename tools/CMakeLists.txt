@@ -6,6 +6,7 @@ target_sources(tools
     scylla-types.cc
     scylla-sstable.cc
     scylla-nodetool.cc
+    scylla-s3.cc
     schema_loader.cc
     utils.cc
     lua_sstable_consumer.cc)

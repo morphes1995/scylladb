@@ -46,6 +46,7 @@ class snitch_ptr;
 } // namespace locator
 
 namespace cql_transport { class controller; }
+namespace s3 { class controller; }
 namespace db {
 class snapshot_ctl;
 class config;
@@ -134,5 +135,7 @@ future<> set_load_meter(http_context& ctx, service::load_meter& lm);
 future<> unset_load_meter(http_context& ctx);
 future<> set_server_cql_server_test(http_context& ctx, cql_transport::controller& ctl);
 future<> unset_server_cql_server_test(http_context& ctx);
+future<> set_server_s3_admin(http_context& ctx, s3::controller& ctl);
+future<> unset_server_s3_admin(http_context& ctx);
 
 }

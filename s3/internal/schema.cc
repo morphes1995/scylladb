@@ -68,10 +68,32 @@ schema_ptr bucket_metadata_schema() {
     return schema;
 }
 
+schema_ptr user_metadata_schema() {
+    static thread_local auto schema = [] {
+        auto id = generate_legacy_id(KEYSPACE_NAME, USER_METADATA_TABLE);
+        schema_builder builder(KEYSPACE_NAME, USER_METADATA_TABLE, std::make_optional(id));
+        builder.with_column("user_id", utf8_type, column_kind::partition_key); /* used as access key */
+        builder.with_column("user_uuid", uuid_type);
+        builder.with_column("display_name", utf8_type);
+        builder.with_column("secret_key", utf8_type);
+        builder.with_column("email", utf8_type);
+        builder.with_column("role", short_type);
+        builder.with_column("status", short_type);
+        builder.with_column("max_buckets", int32_type);
+        builder.with_column("creation_time", long_type);
+        builder.with_column("update_time", long_type);
+        builder.set_comment(USER_META_TABLE_COMMENT);
+        builder.with_version(db::system_keyspace::generate_schema_version(id));
+        return builder.build();
+    }();
+    return schema;
+}
+
 static bool has_all_s3_schemas(data_dictionary::database db) {
     return db.has_keyspace(KEYSPACE_NAME)
             && db.has_schema(KEYSPACE_NAME, OBJECT_METADATA_TABLE)
-            && db.has_schema(KEYSPACE_NAME, BUCKET_METADATA_TABLE);
+            && db.has_schema(KEYSPACE_NAME, BUCKET_METADATA_TABLE)
+            && db.has_schema(KEYSPACE_NAME, USER_METADATA_TABLE);
 }
 
 static future<> create_keyspace_if_not_exists_impl(
@@ -137,6 +159,11 @@ static future<> create_keyspace_if_not_exists_impl(
             ks_logger.info("Create table {}.{} for s3.", KEYSPACE_NAME, BUCKET_METADATA_TABLE);
             co_await service::prepare_new_column_family_announcement(
                     mutations, proxy.local(), *ksm, bucket_metadata_schema(), ts);
+        }
+        if (!db.has_schema(KEYSPACE_NAME, USER_METADATA_TABLE)) {
+            ks_logger.info("Create table {}.{} for s3.", KEYSPACE_NAME, USER_METADATA_TABLE);
+            co_await service::prepare_new_column_family_announcement(
+                    mutations, proxy.local(), *ksm, user_metadata_schema(), ts);
         }
 
         if (mutations.empty()) {

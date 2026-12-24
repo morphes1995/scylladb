@@ -68,6 +68,9 @@ std::string_view trim_ascii_whitespace(std::string_view sv) noexcept;
 
 // refer to https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucketnamingrules.html
 bool validate_bucket_name(std::string_view bucket) noexcept;
+bool validate_user_id(std::string_view user_id) noexcept;
+bool validate_secret_key(std::string_view secret_key) noexcept;
+seastar::sstring generate_secret_key();
 
 // finds the smallest string strictly greater than every string starting with prefix,
 // so that the clustering range [prefix, *ub) matches exactly all keys with that prefix (and nothing beyond).

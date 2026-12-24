@@ -3,6 +3,7 @@ find_package(rapidxml REQUIRED)
 add_library(s3 STATIC)
 target_sources(s3
   PRIVATE
+    api_admin.cc
     api_router.cc
     base_handler.cc
     bucket_cache.cc
@@ -13,6 +14,7 @@ target_sources(s3
     internal/object.cc
     internal/objects_list.cc
     internal/schema.cc
+    internal/user.cc
     object_handler.cc
     op_tracker.cc
     server.cc

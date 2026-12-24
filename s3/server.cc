@@ -27,6 +27,7 @@ server::server(service::storage_proxy& proxy,
         , _op_tracker(op_tracker)
         , _bucket_cache(cache)
         , _ssg(ssg)
+        , _api_admin(proxy, op_tracker, ssg)
         , _enabled_servers{}
         , _pending_requests{}
         {

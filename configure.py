@@ -1243,6 +1243,8 @@ api = ['api/api.cc',
        Json2Code('api/api-doc/authorization_cache.json'),
        'api/raft.cc',
        Json2Code('api/api-doc/raft.json'),
+       'api/s3_admin.cc',
+       Json2Code('api/api-doc/s3_admin.json'),
        Json2Code('api/api-doc/cql_server_test.json'),
        'api/cql_server_test.cc',
        ]
@@ -1278,6 +1280,7 @@ redis = [
         ]
 
 s3 = [
+    's3/api_admin.cc',
     's3/api_router.cc',
     's3/base_handler.cc',
     's3/bucket_cache.cc',
@@ -1288,6 +1291,7 @@ s3 = [
     's3/internal/object.cc',
     's3/internal/objects_list.cc',
     's3/internal/schema.cc',
+    's3/internal/user.cc',
     's3/object_handler.cc',
     's3/op_tracker.cc',
     's3/service_handler.cc',
@@ -1363,6 +1367,7 @@ scylla_tools = ['tools/read_mutation.cc',
                 'tools/scylla-types.cc',
                 'tools/scylla-sstable.cc',
                 'tools/scylla-nodetool.cc',
+                'tools/scylla-s3.cc',
                 'tools/schema_loader.cc',
                 'tools/load_system_tablets.cc',
                 'tools/utils.cc',

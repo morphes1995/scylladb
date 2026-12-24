@@ -69,6 +69,8 @@ public:
     virtual future<> start_server() override;
     virtual future<> stop_server() override;
     virtual future<> request_stop_server() override;
+
+    sharded<server>& get_server() noexcept { return _server; }
 };
 
 }

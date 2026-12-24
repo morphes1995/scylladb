@@ -1,10 +1,18 @@
 #include "utils.hh"
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <stdexcept>
 #include <vector>
+
+#include <fmt/format.h>
+#include <gnutls/crypto.h>
+
+#include "bytes.hh"
+#include "utils/base64.hh"
 
 namespace s3{
 
@@ -192,6 +200,48 @@ bool validate_bucket_name(std::string_view bucket) noexcept {
         return false;
     }
     return true;
+}
+
+bool validate_user_id(std::string_view user_id) noexcept {
+    if (user_id.size() < 3 || user_id.size() > 64) {
+        return false;
+    }
+    if (user_id == "default" || user_id.front() == '_') {
+        return false;
+    }
+    for (char c : user_id) {
+        const bool ok = (c >= 'A' && c <= 'Z')
+                || (c >= 'a' && c <= 'z')
+                || (c >= '0' && c <= '9')
+                || c == '.' || c == '_' || c == '-';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool validate_secret_key(std::string_view secret_key) noexcept {
+    if (secret_key.size() < 8 || secret_key.size() > 128) {
+        return false;
+    }
+    for (char c : secret_key) {
+        const auto uc = static_cast<unsigned char>(c);
+        if (uc < 0x21 || uc > 0x7E) {
+            return false;
+        }
+    }
+    return true;
+}
+
+seastar::sstring generate_secret_key() {
+    // 30 random bytes encode to exactly 40 Base64 characters with no '=' padding.
+    std::array<uint8_t, 30> raw{};
+    const int ret = gnutls_rnd(GNUTLS_RND_KEY, raw.data(), raw.size());
+    if (ret != 0) {
+        throw std::runtime_error(fmt::format("Failed to generate random secret key ({}): {}", ret, gnutls_strerror(ret)));
+    }
+    return seastar::sstring(base64_encode(bytes_view(reinterpret_cast<const int8_t*>(raw.data()), raw.size())));
 }
 
 std::optional<seastar::sstring> smallest_str_strictly_greater_than(std::string_view prefix) {

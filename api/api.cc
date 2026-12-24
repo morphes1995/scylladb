@@ -35,6 +35,7 @@
 #include "task_manager_test.hh"
 #include "tasks.hh"
 #include "raft.hh"
+#include "s3_admin.hh"
 
 logging::logger apilog("api");
 
@@ -366,6 +367,17 @@ future<> set_server_raft(http_context& ctx, sharded<service::raft_group_registry
 
 future<> unset_server_raft(http_context& ctx) {
     return ctx.http_server.set_routes([&ctx] (routes& r) { unset_raft(ctx, r); });
+}
+
+future<> set_server_s3_admin(http_context& ctx, s3::controller& ctl) {
+    return register_api(ctx, "s3_admin", "The S3 user administration API",
+            [&ctl] (http_context& ctx, routes& r) {
+                set_s3_admin(ctx, r, ctl);
+            });
+}
+
+future<> unset_server_s3_admin(http_context& ctx) {
+    return ctx.http_server.set_routes([&ctx] (routes& r) { unset_s3_admin(ctx, r); });
 }
 
 void req_params::process(const request& req) {

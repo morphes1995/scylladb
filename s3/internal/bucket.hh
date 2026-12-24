@@ -5,6 +5,7 @@
 #include <vector>
 
 #include <seastar/core/future.hh>
+#include <seastar/core/shared_ptr.hh>
 #include <seastar/core/smp.hh>
 #include <seastar/core/sstring.hh>
 
@@ -32,6 +33,8 @@ struct bucket_info {
     int32_t shard_count = default_bucket_shards;
     bucket_status status = bucket_status::active;
 };
+
+using bucket_info_ptr = seastar::lw_shared_ptr<const bucket_info>;
 
 enum class create_bucket_status {
     created,

@@ -48,7 +48,7 @@ public:
 
     using cache_type = utils::loading_cache<
             seastar::sstring,
-            std::optional<internal::bucket_info>,
+            internal::bucket_info_ptr,
             1,
             utils::loading_cache_reload_enabled::yes>;
 
@@ -57,6 +57,7 @@ private:
     op_tracker& _op_tracker;
     gms::gossiper& _gossiper;
     netw::messaging_service& _ms;
+    bool _caching_enabled = true;
     cache_type _cache;
 
     std::function<void(uint32_t)> _cfg_cb;
@@ -66,6 +67,7 @@ private:
     utils::observer<uint32_t> _max_entries_observer;
 
     void update_config_from_db();
+    seastar::future<internal::bucket_info_ptr> load_and_cache(seastar::sstring bucket);
     std::vector<gms::inet_address> live_peers() const;
     seastar::future<> send_peer_invalidate(
             gms::inet_address ep,
@@ -82,9 +84,13 @@ public:
 
     static utils::loading_cache_config make_config(const db::config& cfg) noexcept;
 
-    // Looks up bucket metadata from the shard-local cache (loading at LOCAL_QUORUM on miss).
-    // Returns std::nullopt when the bucket does not exist, without retaining negative cache entries.
-    seastar::future<std::optional<internal::bucket_info>> get(const seastar::sstring& bucket);
+    // Synchronous fast-path lookup for a cached bucket entry (no copy, no coroutine allocation).
+    // Returns nullptr on cache miss or when caching is disabled.
+    internal::bucket_info_ptr try_get_cached(const seastar::sstring& bucket) noexcept;
+
+    // Looks up bucket metadata (synchronously on hit; loading at LOCAL_QUORUM on miss).
+    // Returns nullptr when the bucket does not exist, without retaining negative cache entries.
+    seastar::future<internal::bucket_info_ptr> get(const seastar::sstring& bucket);
 
     // Invalidates `bucket` on the current shard immediately (including aborting any in-flight load's cache fill).
     void invalidate(const seastar::sstring& bucket);

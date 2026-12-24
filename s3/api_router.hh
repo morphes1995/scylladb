@@ -35,7 +35,7 @@ struct s3_req_state{
 
     // Populated by pre_handle() and consumed by do_handle() / post_handle().
     s3_auth_context auth;
-    std::optional<internal::bucket_info> bucket_info;
+    internal::bucket_info_ptr bucket_info;
     s3::op_guard op_guard;
     std::chrono::steady_clock::time_point start_time = std::chrono::steady_clock::now();
 };

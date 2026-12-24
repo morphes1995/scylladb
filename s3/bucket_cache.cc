@@ -42,11 +42,16 @@ bucket_cache::bucket_cache(
     , _op_tracker(op_tracker)
     , _gossiper(gossiper)
     , _ms(ms)
+    , _caching_enabled(proxy.local_db().get_config().s3_bucket_cache_expiry_in_ms() != 0)
     , _cache(make_config(proxy.local_db().get_config()), cache_logger
      // cache load function that read bucket meta from db
-    , [this] (const sstring& bucket) {
+    , [this] (const sstring& bucket) -> future<internal::bucket_info_ptr> {
         cache_logger.debug("loading bucket[{}] metadata into cache", bucket);
-        return internal::get_bucket(_proxy, bucket);
+        auto info = co_await internal::get_bucket(_proxy, bucket);
+        if (!info) {
+            co_return nullptr;
+        }
+        co_return make_lw_shared<const internal::bucket_info>(std::move(*info));
     })
     // when max entries, expiry/refresh time change observed, call _config_action to hot update cache config
     , _cfg_cb([this] (uint32_t) { (void)_config_action.trigger_later(); })
@@ -66,13 +71,30 @@ void bucket_cache::update_config_from_db() {
     }
 }
 
-future<std::optional<internal::bucket_info>> bucket_cache::get(const sstring& bucket) {
+internal::bucket_info_ptr bucket_cache::try_get_cached(const sstring& bucket) noexcept {
+    if (!_caching_enabled) {
+        return nullptr;
+    }
+    if (auto vp = _cache.find(bucket)) {
+        return *vp;
+    }
+    return nullptr;
+}
+
+future<internal::bucket_info_ptr> bucket_cache::load_and_cache(sstring bucket) {
     auto res = co_await _cache.get(bucket);
     if (!res) {
         // Avoid negative caching so newly created buckets become visible immediately.
         _cache.remove(bucket);
     }
     co_return res;
+}
+
+future<internal::bucket_info_ptr> bucket_cache::get(const sstring& bucket) {
+    if (auto cached = try_get_cached(bucket)) {
+        return make_ready_future<internal::bucket_info_ptr>(std::move(cached));
+    }
+    return load_and_cache(bucket);
 }
 
 void bucket_cache::invalidate(const sstring& bucket) {
@@ -162,7 +184,12 @@ future<> bucket_cache::invalidate_cluster(
 }
 
 bool bucket_cache::update_config(utils::loading_cache_config cfg) {
-    return _cache.update_config(std::move(cfg));
+    const bool enabled = cfg.expiry != lowres_clock::duration(0);
+    if (!_cache.update_config(std::move(cfg))) {
+        return false;
+    }
+    _caching_enabled = enabled;
+    return true;
 }
 
 void bucket_cache::reset() noexcept {

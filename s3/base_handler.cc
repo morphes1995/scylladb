@@ -72,11 +72,10 @@ base_handler::pre_handle(s3_req_state& req_state) {
     }
 
     if (needs_bucket_check(req_state)) {
-        internal::bucket_info info;
-        if (auto bucket_err = co_await get_bucket_info(req_state.bucket, kind == op_kind::write, &info)) {
+        if (auto bucket_err = co_await get_bucket_info(
+                req_state.bucket, kind == op_kind::write, &req_state.bucket_info)) {
             co_return bucket_err;
         }
-        req_state.bucket_info = std::move(info);
 
         if (auto acl_err = co_await check_bucket_acl(req_state)) {
             co_return acl_err;
@@ -112,10 +111,10 @@ base_handler::check_bucket_acl(const s3_req_state& req_state) {
 }
 
 future<std::optional<s3_op_handle_result>>
-base_handler::get_bucket_info(const sstring& bucket, bool is_write, internal::bucket_info* info_out) {
-    std::optional<internal::bucket_info> bucket_opt;
+base_handler::get_bucket_info(const sstring& bucket, bool is_write, internal::bucket_info_ptr* info_out) {
+    internal::bucket_info_ptr bucket_ptr;
     try {
-        bucket_opt = co_await _bucket_cache.get(bucket);
+        bucket_ptr = co_await _bucket_cache.get(bucket);
     } catch (...) {
         co_return make_error_result(
             reply::status_type::internal_server_error,
@@ -123,14 +122,14 @@ base_handler::get_bucket_info(const sstring& bucket, bool is_write, internal::bu
             "Failed to check bucket metadata.");
     }
 
-    if (!bucket_opt) {
+    if (!bucket_ptr) {
         co_return make_error_result(
             http::reply::status_type::not_found,
             "NoSuchBucket",
             ::format("The specified bucket {} does not exist", bucket));
     }
 
-    if (is_write && bucket_opt->status != internal::bucket_status::active) {
+    if (is_write && bucket_ptr->status != internal::bucket_status::active) {
         co_return make_error_result(
             http::reply::status_type::forbidden,
             "Operation not allowed",
@@ -138,7 +137,7 @@ base_handler::get_bucket_info(const sstring& bucket, bool is_write, internal::bu
     }
 
     if (info_out) {
-        *info_out = std::move(*bucket_opt);
+        *info_out = std::move(bucket_ptr);
     }
     co_return std::nullopt;
 }

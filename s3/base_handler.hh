@@ -11,6 +11,7 @@
 #include "bytes.hh"
 #include "cql3/selection/selection.hh"
 #include "log.hh"
+#include "s3/bucket_cache.hh"
 #include "s3/internal/bucket.hh"
 #include "utils/managed_bytes.hh"
 
@@ -57,7 +58,7 @@ protected:
     future<std::optional<s3_op_handle_result>> get_bucket_info(
         const sstring& bucket,
         bool is_write,
-        internal::bucket_info* info_out = nullptr);
+        internal::bucket_info_ptr* info_out = nullptr);
 
     template <typename Fn>
     void for_each_present_cell(

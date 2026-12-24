@@ -1121,10 +1121,10 @@ db::config::config(std::shared_ptr<db::extensions> exts)
         "* class: (Default: SimpleStrategy). Set the replication strategy for s3 keyspace.\n"
         "* 'replication_factor': N, (Default: 'replication_factor':1 or 3 depending on live nodes) IFF the class is SimpleStrategy, assign the same replication factor to the entire cluster.\n"
         "* 'datacenter_name': N [,...], (Default: 'dc1:1') IFF the class is NetworkTopologyStrategy, assign replication factors to each data center in a comma separated list.")
-    , s3_bucket_cache_expiry_in_ms(this, "s3_bucket_cache_expiry_in_ms", liveness::LiveUpdate, value_status::Used, 30000,
+    , s3_bucket_cache_expiry_in_ms(this, "s3_bucket_cache_expiry_in_ms", liveness::LiveUpdate, value_status::Used, 90000,
         "How long S3 bucket metadata entries remain valid in the per-shard bucket cache (in milliseconds). "
         "An entry is evicted if it has not been read or refreshed within this duration. Setting this property to 0 disables bucket caching.")
-    , s3_bucket_cache_refresh_in_ms(this, "s3_bucket_cache_refresh_in_ms", liveness::LiveUpdate, value_status::Used, 10000,
+    , s3_bucket_cache_refresh_in_ms(this, "s3_bucket_cache_refresh_in_ms", liveness::LiveUpdate, value_status::Used, 30000,
         "Background refresh interval (in milliseconds) for cached S3 bucket metadata entries when bucket caching is enabled. "
         "If s3_bucket_cache_expiry_in_ms is non-zero, this property must also be non-zero (recommended <= 1/3 of expiry).")
     , s3_bucket_cache_max_entries(this, "s3_bucket_cache_max_entries", liveness::LiveUpdate, value_status::Used, 1024,

@@ -4,11 +4,16 @@
 #include <utility>
 
 #include <seastar/core/coroutine.hh>
+#include <seastar/core/loop.hh>
 #include <seastar/core/smp.hh>
+#include <seastar/core/when_all.hh>
 
 #include "db/config.hh"
+#include "gms/gossiper.hh"
 #include "log.hh"
+#include "message/messaging_service.hh"
 #include "replica/database.hh"
+#include "s3/op_tracker.hh"
 #include "service/storage_proxy.hh"
 
 namespace s3 {
@@ -16,6 +21,9 @@ namespace s3 {
 using namespace seastar;
 
 static logging::logger cache_logger("s3_bucket_cache");
+
+static constexpr auto cluster_invalidate_rpc_timeout = std::chrono::seconds(5);
+static constexpr auto cluster_drain_rpc_timeout = std::chrono::seconds(5);
 
 utils::loading_cache_config bucket_cache::make_config(const db::config& cfg) noexcept {
     return utils::loading_cache_config{
@@ -25,8 +33,15 @@ utils::loading_cache_config bucket_cache::make_config(const db::config& cfg) noe
     };
 }
 
-bucket_cache::bucket_cache(service::storage_proxy& proxy)
+bucket_cache::bucket_cache(
+        service::storage_proxy& proxy,
+        op_tracker& op_tracker,
+        gms::gossiper& gossiper,
+        netw::messaging_service& ms)
     : _proxy(proxy)
+    , _op_tracker(op_tracker)
+    , _gossiper(gossiper)
+    , _ms(ms)
     , _cache(make_config(proxy.local_db().get_config()), cache_logger
      // cache load function that read bucket meta from db
     , [this] (const sstring& bucket) {
@@ -66,10 +81,84 @@ void bucket_cache::invalidate(const sstring& bucket) {
                        bucket, this_shard_id(), _cache.size());
 }
 
-future<> bucket_cache::invalidate_all_shards(const sstring& bucket) {
-    return container().invoke_on_all([bucket] (bucket_cache& local) {
+future<> bucket_cache::invalidate_all_shards(
+        const sstring& bucket,
+        std::optional<lowres_clock::time_point> drain_deadline) {
+    return container().invoke_on_all([bucket, drain_deadline] (bucket_cache& local) -> future<> {
+        // Evict synchronously before yielding into drain so no subsequent miss can reload pre-deleting state
+        // while drain_bucket is not yet armed on this shard.
         local.invalidate(bucket);
+        if (drain_deadline) {
+            return local._op_tracker.drain_bucket(bucket, *drain_deadline);
+        }
+        return make_ready_future<>();
     });
+}
+
+std::vector<gms::inet_address> bucket_cache::live_peers() const {
+    const auto self = _gossiper.get_broadcast_address();
+    auto members = _gossiper.get_live_members();
+    std::vector<gms::inet_address> peers;
+    peers.reserve(members.size());
+    for (const auto& ep : members) {
+        if (ep != self) {
+            peers.push_back(ep);
+        }
+    }
+    return peers;
+}
+
+future<> bucket_cache::send_peer_invalidate(
+        gms::inet_address ep,
+        sstring bucket,
+        uint64_t drain_timeout_ms,
+        lowres_clock::duration rpc_timeout) {
+    try {
+        co_await _ms.send_s3_bucket_cache_invalidate(
+                netw::msg_addr{ep, 0} /* server side shard 0 receive the msg */,
+                bucket, drain_timeout_ms, rpc_timeout);
+    } catch (...) {
+        if (drain_timeout_ms > 0) {
+            cache_logger.error("failed to invalidate and drain bucket[{}] on peer {}: {}",
+                    bucket, ep, std::current_exception());
+            throw;
+        }
+        cache_logger.warn("failed to invalidate bucket[{}] cache on peer {}: {}",
+                bucket, ep, std::current_exception());
+    }
+}
+
+future<> bucket_cache::invalidate_cluster(
+        const sstring& bucket,
+        std::optional<std::chrono::milliseconds> drain_timeout) {
+    uint64_t timeout_ms = 0;
+    lowres_clock::duration rpc_timeout = cluster_invalidate_rpc_timeout;
+    std::optional<lowres_clock::time_point> deadline;
+
+    if (drain_timeout) {
+        auto effective = *drain_timeout;
+        if (effective <= std::chrono::milliseconds::zero()) {
+            cache_logger.warn("non-positive drain_timeout ({}ms) for bucket[{}]; using default {}ms",
+                    effective.count(), bucket, default_drain_timeout.count());
+            effective = default_drain_timeout;
+        }
+        timeout_ms = static_cast<uint64_t>(effective.count());
+        rpc_timeout = std::chrono::duration_cast<lowres_clock::duration>(
+                effective + cluster_drain_rpc_timeout);
+        deadline = lowres_clock::now() + std::chrono::duration_cast<lowres_clock::duration>(effective);
+    }
+
+    auto peers = live_peers();
+    auto local_f = invalidate_all_shards(bucket, deadline);
+    if (peers.empty()) {
+        co_await std::move(local_f);
+        co_return;
+    }
+
+    auto remote_f = seastar::parallel_for_each(peers, [this, bucket, timeout_ms, rpc_timeout] (gms::inet_address ep) {
+        return send_peer_invalidate(ep, bucket, timeout_ms, rpc_timeout);
+    });
+    co_await when_all_succeed(std::move(local_f), std::move(remote_f));
 }
 
 bool bucket_cache::update_config(utils::loading_cache_config cfg) {

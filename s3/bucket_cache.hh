@@ -1,14 +1,18 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <vector>
 
 #include <seastar/core/future.hh>
+#include <seastar/core/lowres_clock.hh>
 #include <seastar/core/sharded.hh>
 #include <seastar/core/sstring.hh>
 
+#include "gms/inet_address.hh"
 #include "s3/internal/bucket.hh"
 #include "utils/loading_cache.hh"
 #include "utils/observable.hh"
@@ -18,11 +22,21 @@ namespace db {
 class config;
 }
 
+namespace gms {
+class gossiper;
+}
+
+namespace netw {
+class messaging_service;
+}
+
 namespace service {
 class storage_proxy;
 }
 
 namespace s3 {
+
+class op_tracker;
 
 // Per-shard cache for s3.bucket_metadata lookups using utils::loading_cache.
 // Uses background periodic refresh (`loading_cache_reload_enabled::yes`) for hot buckets
@@ -30,6 +44,8 @@ namespace s3 {
 // Missing buckets are never negatively cached beyond a single concurrent miss flight.
 class bucket_cache : public seastar::peering_sharded_service<bucket_cache> {
 public:
+    static constexpr std::chrono::milliseconds default_drain_timeout = std::chrono::seconds(30);
+
     using cache_type = utils::loading_cache<
             seastar::sstring,
             std::optional<internal::bucket_info>,
@@ -38,6 +54,9 @@ public:
 
 private:
     service::storage_proxy& _proxy;
+    op_tracker& _op_tracker;
+    gms::gossiper& _gossiper;
+    netw::messaging_service& _ms;
     cache_type _cache;
 
     std::function<void(uint32_t)> _cfg_cb;
@@ -47,9 +66,19 @@ private:
     utils::observer<uint32_t> _max_entries_observer;
 
     void update_config_from_db();
+    std::vector<gms::inet_address> live_peers() const;
+    seastar::future<> send_peer_invalidate(
+            gms::inet_address ep,
+            seastar::sstring bucket,
+            uint64_t drain_timeout_ms,
+            seastar::lowres_clock::duration rpc_timeout);
 
 public:
-    explicit bucket_cache(service::storage_proxy& proxy);
+    bucket_cache(
+            service::storage_proxy& proxy,
+            op_tracker& op_tracker,
+            gms::gossiper& gossiper,
+            netw::messaging_service& ms);
 
     static utils::loading_cache_config make_config(const db::config& cfg) noexcept;
 
@@ -61,8 +90,18 @@ public:
     void invalidate(const seastar::sstring& bucket);
 
     // Invalidates `bucket` across all CPU shards on this node.
-    // todo: broadcast invalidation RPC to peer nodes via messaging_service for multi-node clusters.
-    seastar::future<> invalidate_all_shards(const seastar::sstring& bucket);
+    // When `drain_deadline` is provided, also drains in-flight bucket writes on each shard until `drain_deadline`
+    seastar::future<> invalidate_all_shards(
+            const seastar::sstring& bucket,
+            std::optional<seastar::lowres_clock::time_point> drain_deadline = std::nullopt);
+
+    // Invalidates `bucket` across all shards on this node and all live peers.
+    // When `drain_timeout` is std::nullopt, performs best-effort cache invalidation (logs peer failures).
+    // When `drain_timeout` is provided, atomically invalidates and drains in-flight bucket writes across
+    // all nodes and propagates any local or peer failure/timeout so callers fail safe.
+    seastar::future<> invalidate_cluster(
+            const seastar::sstring& bucket,
+            std::optional<std::chrono::milliseconds> drain_timeout = std::nullopt);
 
     bool update_config(utils::loading_cache_config cfg);
     // Drops all cached entries on the shard and invalidates any in-flight loads

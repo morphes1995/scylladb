@@ -202,7 +202,8 @@ enum class messaging_verb : int32_t {
     TABLE_LOAD_STATS = 72,
     JOIN_NODE_QUERY = 73,
     TASKS_GET_CHILDREN = 74,
-    LAST = 75,
+    S3_BUCKET_CACHE_INVALIDATE = 75,
+    LAST = 76,
 };
 
 } // namespace netw
@@ -510,6 +511,13 @@ public:
     void register_tasks_get_children(std::function<future<tasks::get_children_response> (const rpc::client_info& cinfo, tasks::get_children_request)>&& func);
     future<> unregister_tasks_get_children();
     future<tasks::get_children_response> send_tasks_get_children(msg_addr id, tasks::get_children_request);
+
+    // Wrapper for S3_BUCKET_CACHE_INVALIDATE
+    // When drain_timeout_ms == 0, invalidates cached bucket entries only;
+    // when drain_timeout_ms > 0, invalidates cached entries and drains in-flight bucket writes.
+    void register_s3_bucket_cache_invalidate(std::function<future<> (const rpc::client_info& cinfo, sstring bucket, uint64_t drain_timeout_ms)>&& func);
+    future<> unregister_s3_bucket_cache_invalidate();
+    future<> send_s3_bucket_cache_invalidate(msg_addr id, sstring bucket, uint64_t drain_timeout_ms, clock_type::duration rpc_timeout);
 
     void foreach_server_connection_stats(std::function<void(const rpc::client_info&, const rpc::stats&)>&& f) const;
 

@@ -3,12 +3,14 @@
  */
 
 #include <chrono>
+#include <optional>
 #include <seastar/core/lowres_clock.hh>
 #include <seastar/core/timed_out_error.hh>
 #include <seastar/net/dns.hh>
 #include "controller.hh"
 #include "db/config.hh"
 #include "gms/gossiper.hh"
+#include "message/messaging_service.hh"
 #include "s3/bucket_cache.hh"
 #include "s3/op_tracker.hh"
 #include "s3/internal/schema.hh"
@@ -27,6 +29,7 @@ controller::controller(
         sharded<service::storage_proxy>& proxy,
         sharded<service::migration_manager>& mm,
         sharded<gms::gossiper>& gossiper,
+        sharded<netw::messaging_service>& ms,
         sharded<qos::service_level_controller>& sl_controller,
         const db::config& config,
         seastar::scheduling_group sg)
@@ -34,6 +37,7 @@ controller::controller(
     , _proxy(proxy)
     , _mm(mm)
     , _gossiper(gossiper)
+    , _ms(ms)
     , _sl_controller(sl_controller)
     , _config(config)
 {
@@ -75,7 +79,19 @@ future<> controller::start_server() {
         net::inet_address addr = utils::resolve(_config.s3_address, std::nullopt).get();
 
         _op_tracker.start().get();
-        _bucket_cache.start(std::ref(_proxy)).get();
+        _bucket_cache.start(std::ref(_proxy), std::ref(_op_tracker), std::ref(_gossiper), std::ref(_ms)).get();
+        _ms_handlers_registered = true;
+        _ms.invoke_on_all([this] (netw::messaging_service& ms) {
+            auto& cache = _bucket_cache.local();
+            ms.register_s3_bucket_cache_invalidate([&cache] (const rpc::client_info&, sstring bucket, uint64_t drain_timeout_ms) -> future<> {
+                // rpc server side handle func
+                std::optional<lowres_clock::time_point> deadline;
+                if (drain_timeout_ms > 0) {
+                    deadline = lowres_clock::now() + std::chrono::milliseconds(drain_timeout_ms);
+                }
+                return cache.invalidate_all_shards(bucket, deadline);
+            });
+        }).get();
         _server.start(std::ref(_proxy), std::ref(_sl_controller), std::ref(_op_tracker), std::ref(_bucket_cache), *_ssg).get();
 
         // Note: from this point on, if start_server() throws for any reason,
@@ -119,6 +135,12 @@ future<> controller::stop_server() {
             logger.warn("Timed out waiting for in-flight S3 operations to drain; forcing HTTP connections to close");
         }
         _server.stop().get();
+        if (_ms_handlers_registered) {
+            _ms.invoke_on_all([] (netw::messaging_service& ms) {
+                return ms.unregister_s3_bucket_cache_invalidate();
+            }).get();
+            _ms_handlers_registered = false;
+        }
         _bucket_cache.stop().get();
         _op_tracker.stop().get();
         _listen_addresses.clear();

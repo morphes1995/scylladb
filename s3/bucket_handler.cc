@@ -176,7 +176,8 @@ bucket_handler::handle_create_bucket(const s3_req_state& req_state) {
 
     switch (create_res.status) {
         case internal::create_bucket_status::created: {
-            co_await _bucket_cache.invalidate_all_shards(bucket);
+            // invalidate the bucket cache entry cross all cluster nodes
+            co_await _bucket_cache.invalidate_cluster(bucket);
             s3_op_handle_result res;
             res.status = reply::status_type::ok;
             res.header["Location"] = "/" + bucket;
@@ -241,13 +242,13 @@ bucket_handler::handle_delete_bucket(const s3_req_state& req_state) {
     }
     const auto& old_bucket_info = *mark_res.old_bucket_info;
 
-    // Phase 2 & 3: Invalidate cached bucket state, drain in-flight writes, then verify the bucket is empty.
-    // todo cross nodes invalidate + drain
+    // Phase 2 & 3: Invalidate cached bucket state, drain in-flight writes across all nodes,
+    // then verify the bucket is empty.
     bool empty = false;
     try {
-        co_await _bucket_cache.invalidate_all_shards(bucket);
-        static constexpr auto drain_timeout = std::chrono::seconds(30);
-        co_await _op_tracker.drain_bucket_all_shards(bucket, lowres_clock::now() + drain_timeout);
+        // invalidate the bucket cache entry cross all cluster nodes, because the effective bucket status is deleting now
+        // then drain all bucket write ops cross all cluster nodes
+        co_await _bucket_cache.invalidate_cluster(bucket, bucket_cache::default_drain_timeout);
         empty = co_await internal::is_bucket_empty(_proxy, old_bucket_info.id, old_bucket_info.shard_count);
     } catch (...) {
         blogger.error("error while draining and checking bucket[{}] id={} emptiness: {}",
@@ -257,7 +258,9 @@ bucket_handler::handle_delete_bucket(const s3_req_state& req_state) {
     // Phase 4: Delete bucket (only if drain + check succeeded and empty), or restore to active.
     bool applied = co_await internal::finalize_delete_bucket(
             _proxy, bucket, old_bucket_info.id, /*is_delete=*/empty, _ssg);
-    co_await _bucket_cache.invalidate_all_shards(bucket);
+    // re-invalidate the bucket cache entry cross all cluster nodes,
+    // because the bucket is ether deleted or status changed
+    co_await _bucket_cache.invalidate_cluster(bucket);
     if (!empty) {
         co_return make_error_result(
             reply::status_type::conflict,

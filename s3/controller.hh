@@ -21,6 +21,10 @@ namespace gms {
 class gossiper;
 }
 
+namespace netw {
+class messaging_service;
+}
+
 namespace qos {
 class service_level_controller;
 }
@@ -37,6 +41,7 @@ class controller : public protocol_server {
     sharded<service::storage_proxy>& _proxy;
     sharded<service::migration_manager>& _mm;
     sharded<gms::gossiper>& _gossiper;
+    sharded<netw::messaging_service>& _ms;
     sharded<qos::service_level_controller>& _sl_controller;
     const db::config& _config;
     std::vector<socket_address> _listen_addresses;
@@ -44,12 +49,14 @@ class controller : public protocol_server {
     sharded<bucket_cache> _bucket_cache;
     sharded<server> _server;
     std::optional<smp_service_group> _ssg;
+    bool _ms_handlers_registered = false;
 
 public:
     controller(
         sharded<service::storage_proxy>& proxy,
         sharded<service::migration_manager>& mm,
         sharded<gms::gossiper>& gossiper,
+        sharded<netw::messaging_service>& ms,
         sharded<qos::service_level_controller>& sl_controller,
         const db::config& config,
         seastar::scheduling_group sg);

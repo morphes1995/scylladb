@@ -18,6 +18,7 @@ public:
     struct payload_info {
         fragmented_temporary_buffer buffer;
         sstring md5sum;
+        sstring sha256sum;
     };
     object_handler(
             service::storage_proxy& proxy,
@@ -42,7 +43,7 @@ private:
         const std::vector<sstring>& column_names,
         seastar::noncopyable_function<void(const std::string&, bytes_view, s3_op_handle_result&)> handle_cell);
 
-    future<payload_info> read_and_hash_payload(input_stream<char>& stream, int32_t size);
+    future<payload_info> read_and_hash_payload(input_stream<char>& stream, int32_t size, bool compute_sha256);
     void apply_live_cell(
         const schema& s,
         deletable_row& row,

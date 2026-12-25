@@ -1296,6 +1296,7 @@ s3 = [
     's3/op_tracker.cc',
     's3/service_handler.cc',
     's3/server.cc',
+    's3/sigv4.cc',
     's3/utils.cc',
 ]
 

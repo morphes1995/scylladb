@@ -19,6 +19,7 @@ target_sources(s3
     op_tracker.cc
     server.cc
     service_handler.cc
+    sigv4.cc
     utils.cc
     ${cql_grammar_srcs})
 target_include_directories(s3

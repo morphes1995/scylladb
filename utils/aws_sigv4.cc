@@ -16,7 +16,7 @@ using namespace std::chrono_literals;
 namespace utils {
 namespace aws {
 
-static hmac_sha256_digest hmac_sha256(std::string_view key, std::string_view msg) {
+hmac_sha256_digest hmac_sha256(std::string_view key, std::string_view msg) {
     hmac_sha256_digest digest;
     int ret = gnutls_hmac_fast(GNUTLS_MAC_SHA256, key.data(), key.size(), msg.data(), msg.size(), digest.data());
     if (ret) {
@@ -25,7 +25,7 @@ static hmac_sha256_digest hmac_sha256(std::string_view key, std::string_view msg
     return digest;
 }
 
-static hmac_sha256_digest get_signature_key(std::string_view key, std::string_view date_stamp, std::string_view region_name, std::string_view service_name) {
+hmac_sha256_digest get_signature_key(std::string_view key, std::string_view date_stamp, std::string_view region_name, std::string_view service_name) {
     auto date = hmac_sha256("AWS4" + std::string(key), date_stamp);
     auto region = hmac_sha256(std::string_view(date.data(), date.size()), region_name);
     auto service = hmac_sha256(std::string_view(region.data(), region.size()), service_name);

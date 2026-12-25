@@ -8,6 +8,7 @@
 #include "log.hh"
 #include "s3/bucket_cache.hh"
 #include "s3/internal/bucket.hh"
+#include "s3/internal/user.hh"
 #include "s3/op_tracker.hh"
 #include "s3_op_handle_result.hh"
 #include "seastar/core/sstring.hh"
@@ -22,7 +23,9 @@ using reply = http::reply;
 namespace s3{
 
 struct s3_auth_context {
-    sstring caller_id = "default";
+    sstring user_id;
+    internal::user_info_ptr user;
+    sstring payload_sha256;
     bool authenticated = false;
 };
 

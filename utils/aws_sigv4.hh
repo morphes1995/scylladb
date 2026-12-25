@@ -31,6 +31,11 @@ using hmac_sha256_digest = std::array<char, 32>;
 
 namespace aws {
 
+hmac_sha256_digest hmac_sha256(std::string_view key, std::string_view msg);
+
+hmac_sha256_digest get_signature_key(std::string_view key, std::string_view date_stamp,
+        std::string_view region_name, std::string_view service_name);
+
 std::string get_signature(std::string_view access_key_id, std::string_view secret_access_key,
         std::string_view host, std::string_view canonical_uri, std::string_view method,
         std::optional<std::string_view> orig_datestamp, std::string_view signed_headers_str, const std::map<std::string_view, std::string_view>& signed_headers_map,

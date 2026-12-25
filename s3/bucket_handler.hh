@@ -86,6 +86,8 @@ private:
     static sstring build_bucket_location_xml(std::string_view region);
     static sstring build_list_objects_xml(
             const sstring& bucket,
+            const sstring& owner_id,
+            const sstring& owner_display_name,
             const list_objects_params& params,
             const std::vector<internal::list_entry>& entries,
             bool is_truncated);

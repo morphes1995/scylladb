@@ -2,6 +2,7 @@
 #include "api_router.hh"
 #include "data_dictionary/data_dictionary.hh"
 #include "s3/internal/object.hh"
+#include "s3/sigv4.hh"
 #include "types/types.hh"
 #include "utils.hh"
 #include "utils/hashers.hh"
@@ -55,20 +56,26 @@ object_handler::do_handle(s3_req_state& req_state) {
 
 
 future<object_handler::payload_info>
-object_handler::read_and_hash_payload(input_stream<char>& stream, int32_t size) {
+object_handler::read_and_hash_payload(input_stream<char>& stream, int32_t size, bool compute_sha256) {
     auto reader = fragmented_temporary_buffer::reader();
     auto buf = co_await reader.read_exactly(stream, size);
     auto view = fragmented_temporary_buffer::view(buf);
 
     md5_hasher h;
+    sha256_hasher sha;
     for (auto&& frag : view) {
         ologger.debug("frag size {}", frag.size());
-        h.update(reinterpret_cast<const char*>(frag.data()), frag.size());
+        const char* data = reinterpret_cast<const char*>(frag.data());
+        h.update(data, frag.size());
+        if (compute_sha256) {
+            sha.update(data, frag.size());
+        }
     }
 
     co_return payload_info{
         .buffer = std::move(buf),
-        .md5sum = to_sstring(h.finalize())
+        .md5sum = to_sstring(h.finalize()),
+        .sha256sum = compute_sha256 ? sstring(to_hex(sha.finalize())) : sstring{},
     };
 }
 
@@ -132,7 +139,14 @@ object_handler::handle_object_put(s3_req_state& req_state) {
     request& req = *req_state.req;
 
     int32_t size = req.content_length;
-    auto payload = co_await read_and_hash_payload(*req.content_stream, size);
+    const bool verify_sha256 = is_sha256_hex(req_state.auth.payload_sha256);
+    auto payload = co_await read_and_hash_payload(*req.content_stream, size, verify_sha256);
+    if (verify_sha256 && !constant_time_hex_equal(payload.sha256sum, req_state.auth.payload_sha256)) {
+        co_return make_error_result(
+            reply::status_type::bad_request,
+            "XAmzContentSHA256Mismatch",
+            "The provided 'x-amz-content-sha256' header does not match what was computed from body.");
+    }
     auto payload_view = fragmented_temporary_buffer::view(payload.buffer);
     ologger.debug("object {} in bucket {} ({}), md5 hash: {}, size {}",
             object, bucket, bucket_info.id, payload.md5sum, payload_view.size_bytes());

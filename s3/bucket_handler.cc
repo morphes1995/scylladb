@@ -1,8 +1,10 @@
 #include "bucket_handler.hh"
 #include "data_dictionary/data_dictionary.hh"
 #include "s3/internal/bucket.hh"
+#include "s3/sigv4.hh"
 #include "utils.hh"
 #include "utils/base64.hh"
+#include "utils/hashers.hh"
 
 #include <fmt/format.h>
 #if __has_include(<rapidxml.h>)
@@ -67,7 +69,6 @@ static void try_tighten_lower_bound(list_objects_params& p, sstring key, bool in
 }
 
 static constexpr std::string_view default_bucket_region = "default";
-static constexpr std::string_view default_bucket_owner = "default";
 
 static bool parse_create_bucket_configuration_xml(sstring& body, sstring& region_out) {
     if (trim_ascii_whitespace(body).empty()) {
@@ -150,23 +151,33 @@ bucket_handler::handle_create_bucket(const s3_req_state& req_state) {
     }
 
     sstring region(default_bucket_region);
+    sstring body;
     if (req.content_stream) {
-        sstring body = co_await seastar::util::read_entire_stream_contiguous(*req.content_stream);
-        if (!parse_create_bucket_configuration_xml(body, region)) {
-            co_return make_error_result(
-                reply::status_type::bad_request,
-                "MalformedXML",
-                "The XML you provided was not well-formed or did not validate against our published schema.");
+        body = co_await seastar::util::read_entire_stream_contiguous(*req.content_stream);
+        if (is_sha256_hex(req_state.auth.payload_sha256)) {
+            // not UNSIGNED-PAYLOAD, so need recomputing the body SHA-256 and compare
+            sha256_hasher h;
+            h.update(body.data(), body.size());
+            const std::string actual_sha = to_hex(h.finalize());
+            if (!constant_time_hex_equal(actual_sha, req_state.auth.payload_sha256)) {
+                co_return make_error_result(
+                    reply::status_type::bad_request,
+                    "XAmzContentSHA256Mismatch",
+                    "The provided 'x-amz-content-sha256' header does not match what was computed.");
+            }
         }
+    }
+    if (!body.empty() && !parse_create_bucket_configuration_xml(body, region)) {
+        co_return make_error_result(
+            reply::status_type::bad_request,
+            "MalformedXML",
+            "The XML you provided was not well-formed or did not validate against our published schema.");
     }
 
     internal::create_bucket_result create_res;
     try {
-        const sstring& owner = req_state.auth.caller_id.empty()
-                ? sstring(default_bucket_owner)
-                : req_state.auth.caller_id;
         create_res = co_await internal::create_bucket(
-            _proxy, bucket, owner, region, internal::default_bucket_shards, _ssg);
+            _proxy, bucket, req_state.auth.user_id, region, internal::default_bucket_shards, _ssg);
     }catch (...) {
         co_return make_error_result(
             reply::status_type::internal_server_error,
@@ -205,19 +216,12 @@ bucket_handler::handle_create_bucket(const s3_req_state& req_state) {
 future<s3_op_handle_result>
 bucket_handler::handle_delete_bucket(const s3_req_state& req_state) {
     const sstring& bucket = req_state.bucket;
-    const sstring& owner = req_state.auth.caller_id.empty()
-            ? sstring(default_bucket_owner)
-            : req_state.auth.caller_id;
+    const sstring& owner = req_state.auth.user_id;
     const internal::bucket_info& bucket_info = *req_state.bucket_info;
     blogger.debug("handle delete bucket[{}] id={} caller={}", bucket, bucket_info.id, owner);
 
-    // Phase 0: Fast-fail ownership and emptiness precheck before flipping status to `deleting`,
+    // Phase 0: Fast-fail emptiness precheck before flipping status to `deleting`,
     // avoiding Paxos LWT, write draining, and write disruption on non-empty buckets.
-    if (!owner.empty() && bucket_info.owner != owner) {
-        co_return make_error_result(
-            reply::status_type::forbidden,
-            "AccessDenied", "Access Denied.");
-    }
     if (!co_await internal::is_bucket_empty(_proxy, bucket_info.id, bucket_info.shard_count)) {
         co_return make_error_result(
             reply::status_type::conflict,
@@ -318,12 +322,15 @@ bucket_handler::handle_list_objects(const s3_req_state& req_state, bool is_v2) {
             params.prefix_upper.value_or("<unbounded>"),
             !params.continuation_token.empty(), params.empty_range);
 
+    const sstring& owner_id = req_state.bucket_info->owner;
+    const sstring& owner_display_name = req_state.auth.user->display_name;
+
     if (params.max_keys == 0 || params.empty_range) {
         blogger.debug("{} bucket[{}] returning empty result immediately", op_name, bucket);
         s3_op_handle_result res;
         res.status = reply::status_type::ok;
         res.mime_type = mime_type_xml;
-        res.resp_body = build_list_objects_xml(bucket, params, {}, false);
+        res.resp_body = build_list_objects_xml(bucket, owner_id, owner_display_name, params, {}, false);
         co_return res;
     }
 
@@ -355,7 +362,7 @@ bucket_handler::handle_list_objects(const s3_req_state& req_state, bool is_v2) {
     s3_op_handle_result res;
     res.status = reply::status_type::ok;
     res.mime_type = mime_type_xml;
-    res.resp_body = build_list_objects_xml(bucket, params, list_res.entries, list_res.is_truncated);
+    res.resp_body = build_list_objects_xml(bucket, owner_id, owner_display_name, params, list_res.entries, list_res.is_truncated);
     co_return res;
 }
 
@@ -503,6 +510,8 @@ bucket_handler::build_bucket_location_xml(std::string_view region) {
 sstring
 bucket_handler::build_list_objects_xml(
         const sstring& bucket,
+        const sstring& owner_id,
+        const sstring& owner_display_name,
         const list_objects_params& params,
         const std::vector<internal::list_entry>& entries,
         bool is_truncated) {
@@ -557,6 +566,10 @@ bucket_handler::build_list_objects_xml(
 
     fmt::memory_buffer cp_buf;
     auto cp_out = fmt::appender(cp_buf);
+    const std::string owner_xml = params.fetch_owner
+            ? fmt::format("<Owner><ID>{}</ID><DisplayName>{}</DisplayName></Owner>",
+                    xml_escape(owner_id), xml_escape(owner_display_name))
+            : std::string{};
 
     for (const auto& entry : entries) {
         if (entry.is_common_prefix) {
@@ -576,7 +589,7 @@ bucket_handler::build_list_objects_xml(
                 format_time_iso8601(entry.last_modified),
                 xml_escape(entry.etag),
                 entry.size,
-                params.fetch_owner ? "<Owner><ID>default</ID><DisplayName>default</DisplayName></Owner>" : "");
+                owner_xml);
     }
 
     if (cp_buf.size() > 0) {

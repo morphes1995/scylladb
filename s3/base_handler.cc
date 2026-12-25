@@ -6,6 +6,8 @@
 #include <seastar/core/coroutine.hh>
 
 #include "data_dictionary/data_dictionary.hh"
+#include "s3/internal/user.hh"
+#include "s3/sigv4.hh"
 #include "types/types.hh"
 #include "utils.hh"
 
@@ -92,21 +94,59 @@ base_handler::post_handle(s3_req_state& req_state, s3_op_handle_result& res) {
         std::chrono::steady_clock::now() - req_state.start_time).count();
     base_logger.debug("completed op={} bucket={} object={} status={} caller={} elapsed_us={}",
             req_state.method, req_state.bucket, req_state.object, res.status,
-            req_state.auth.caller_id, elapsed_us);
+            req_state.auth.user_id, elapsed_us);
     co_return;
 }
 
 future<std::optional<s3_op_handle_result>>
 base_handler::authenticate(s3_req_state& req_state) {
-    // todo : implement  SigV4 / credential verification.
-    req_state.auth.caller_id = "default";
+    sigv4_auth_request sigv4_req;
+    if (auto parse_err = parse_sigv4_request(*req_state.req, sigv4_req)) {
+        co_return make_error_result(parse_err->status, parse_err->code, parse_err->message);
+    }
+
+    // Load user directly from s3.user_metadata (user cache will be added later).
+    std::optional<internal::user_info> user = co_await internal::get_user(_proxy, sigv4_req.access_key_id);
+    if (!user) {
+        co_return make_error_result(
+            reply::status_type::forbidden,
+            "InvalidAccessKeyId",
+            "The AWS Access Key Id you provided does not exist in our records.");
+    }
+    if (user->status != internal::user_status::active) {
+        co_return make_error_result(
+            reply::status_type::forbidden,
+            "AccessDenied",
+            format("Access Denied, user status: {}", internal::user_status_to_string(user->status)));
+    }
+
+    if (auto verify_err = verify_sigv4_signature(*req_state.req, sigv4_req, user->secret_key)) {
+        co_return make_error_result(verify_err->status, verify_err->code, verify_err->message);
+    }
+
+    req_state.auth.user_id = user->user_id;
+    req_state.auth.user = make_lw_shared<const internal::user_info>(std::move(*user));
+    req_state.auth.payload_sha256 = std::move(sigv4_req.payload_sha256);
     req_state.auth.authenticated = true;
+
+    // auth success
     co_return std::nullopt;
 }
 
 future<std::optional<s3_op_handle_result>>
 base_handler::check_bucket_acl(const s3_req_state& req_state) {
-    // todo: implement bucket ACL / policy evaluation.
+    if (!req_state.auth.authenticated) {
+        co_return make_error_result(
+            reply::status_type::forbidden,
+            "AccessDenied",
+            "Access Denied.");
+    }
+    if (req_state.bucket_info->owner != req_state.auth.user_id) {
+        co_return make_error_result(
+            reply::status_type::not_found,
+            "AccessDenied",
+            "Access Denied. bucket not found");
+    }
     co_return std::nullopt;
 }
 

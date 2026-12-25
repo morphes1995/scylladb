@@ -25,7 +25,10 @@ protected:
 
 private:
     future<s3_op_handle_result> handle_list_buckets(const s3_req_state& req_state);
-    static sstring build_list_buckets_xml(const std::vector<internal::bucket_info>& buckets);
+    static sstring build_list_buckets_xml(
+            const sstring& owner_id,
+            const sstring& owner_display_name,
+            const std::vector<internal::bucket_info>& buckets);
 };
 
 } // namespace s3

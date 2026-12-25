@@ -1297,7 +1297,10 @@ s3 = [
     's3/service_handler.cc',
     's3/server.cc',
     's3/sigv4.cc',
-    's3/utils.cc',
+    's3/util/crypto.cc',
+    's3/util/http.cc',
+    's3/util/string.cc',
+    's3/util/time.cc',
 ]
 
 idls = ['idl/gossip_digest.idl.hh',

@@ -48,10 +48,4 @@ std::optional<sigv4_error> verify_sigv4_signature(
         const sigv4_auth_request& auth_req,
         std::string_view secret_key);
 
-// Constant-time equality comparison for two lowercase hex SHA-256 digests.
-bool constant_time_hex_equal(std::string_view a, std::string_view b) noexcept;
-
-// Returns true if `value` is a valid 64-character hex string.
-bool is_sha256_hex(std::string_view value) noexcept;
-
 } // namespace s3

@@ -17,7 +17,7 @@
 #include "log.hh"
 #include "query-result-reader.hh"
 #include "replica/database.hh"
-#include "s3/utils.hh"
+#include "s3/util/string.hh"
 #include "schema/schema.hh"
 #include "service/client_state.hh"
 #include "service/storage_proxy.hh"

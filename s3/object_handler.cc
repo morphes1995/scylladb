@@ -2,9 +2,10 @@
 #include "api_router.hh"
 #include "data_dictionary/data_dictionary.hh"
 #include "s3/internal/object.hh"
-#include "s3/sigv4.hh"
 #include "types/types.hh"
-#include "utils.hh"
+#include "s3/util/crypto.hh"
+#include "s3/util/http.hh"
+#include "s3/util/time.hh"
 #include "utils/hashers.hh"
 
 namespace s3{

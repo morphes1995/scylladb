@@ -1,6 +1,6 @@
 #include "s3/internal/bucket.hh"
 #include "s3/internal/common.hh"
-#include "s3/utils.hh"
+#include "s3/util/time.hh"
 
 #include <algorithm>
 #include <chrono>

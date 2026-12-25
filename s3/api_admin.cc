@@ -11,7 +11,8 @@
 #include <seastar/core/coroutine.hh>
 
 #include "log.hh"
-#include "s3/utils.hh"
+#include "s3/util/crypto.hh"
+#include "s3/util/string.hh"
 
 namespace s3 {
 

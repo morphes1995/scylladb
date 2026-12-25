@@ -9,7 +9,6 @@
 #include <seastar/core/smp.hh>
 #include <seastar/core/sstring.hh>
 
-#include "s3/utils.hh"
 #include "utils/UUID.hh"
 
 namespace service {

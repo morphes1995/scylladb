@@ -14,7 +14,6 @@
 #include "query-request.hh"
 #include "replica/database.hh"
 #include "s3/internal/schema.hh"
-#include "s3/utils.hh"
 #include "schema/schema.hh"
 #include "service/client_state.hh"
 #include "service/paxos/cas_request.hh"
@@ -50,6 +49,19 @@ partition_key make_bucket_shard_pk(const utils::UUID& bucket_id, int32_t shard_i
     raw_pk.push_back(uuid_type->decompose(bucket_id));
     raw_pk.push_back(int32_type->decompose(shard_id));
     return partition_key::from_exploded(raw_pk);
+}
+
+static int32_t bucket_shard(const seastar::sstring& key, int max_shards) {
+    uint32_t hash = 0;
+    const char *str = key.c_str();
+    int length = key.size();
+    while (length--) {
+        unsigned char c = *str++;
+        hash = (hash + (c << 4) + (c >> 4)) * 11;
+    }
+    hash = hash ^ ((hash & 0xFF) << 24);
+
+    return hash % max_shards;
 }
 
 partition_key make_object_pk(const utils::UUID& bucket_id, const sstring& object, int32_t shard_count) {

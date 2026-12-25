@@ -14,7 +14,7 @@
 #include "seastar/core/sstring.hh"
 #include "service/qos/service_level_controller.hh"
 #include "service/storage_proxy.hh"
-#include "utils.hh"
+#include "s3/util/http.hh"
 
 using namespace httpd;
 using request = http::request;

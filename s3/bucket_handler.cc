@@ -1,8 +1,10 @@
 #include "bucket_handler.hh"
 #include "data_dictionary/data_dictionary.hh"
 #include "s3/internal/bucket.hh"
-#include "s3/sigv4.hh"
-#include "utils.hh"
+#include "s3/util/crypto.hh"
+#include "s3/util/http.hh"
+#include "s3/util/string.hh"
+#include "s3/util/time.hh"
 #include "utils/base64.hh"
 #include "utils/hashers.hh"
 

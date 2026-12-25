@@ -5,22 +5,22 @@
 #include "s3/sigv4.hh"
 
 #include <algorithm>
-#include <array>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
-#include <ctime>
 #include <string>
 #include <utility>
 
 #include <boost/algorithm/string/classification.hpp>
 #include <boost/algorithm/string/split.hpp>
 #include <fmt/format.h>
-#include <seastar/http/url.hh>
 
 #include "bytes.hh"
 #include "db_clock.hh"
-#include "s3/utils.hh"
+#include "s3/util/crypto.hh"
+#include "s3/util/http.hh"
+#include "s3/util/string.hh"
+#include "s3/util/time.hh"
 #include "utils/aws_sigv4.hh"
 #include "utils/hashers.hh"
 
@@ -34,89 +34,6 @@ constexpr auto max_clock_skew = std::chrono::minutes(15);
 constexpr std::string_view unsigned_payload_value = "UNSIGNED-PAYLOAD";
 constexpr std::string_view sigv4_algorithm = "AWS4-HMAC-SHA256";
 constexpr std::string_view sigv4_terminator = "aws4_request";
-
-sstring to_lower_sstring(std::string_view sv) {
-    sstring out(sstring::initialized_later(), sv.size());
-    for (size_t i = 0; i < sv.size(); ++i) {
-        out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(sv[i])));
-    }
-    return out;
-}
-
-bool make_utc_time_point(
-        uint32_t year, uint32_t month, uint32_t day,
-        uint32_t hour, uint32_t minute, uint32_t second,
-        std::chrono::system_clock::time_point& out) noexcept {
-    if (month < 1 || month > 12 || day < 1 || day > 31
-            || hour > 23 || minute > 59 || second > 60) {
-        return false;
-    }
-    std::tm tm{};
-    tm.tm_year = static_cast<int>(year) - 1900;
-    tm.tm_mon = static_cast<int>(month) - 1;
-    tm.tm_mday = static_cast<int>(day);
-    tm.tm_hour = static_cast<int>(hour);
-    tm.tm_min = static_cast<int>(minute);
-    tm.tm_sec = static_cast<int>(second);
-    tm.tm_isdst = 0;
-    const std::time_t epoch = timegm(&tm);
-    if (epoch == static_cast<std::time_t>(-1)) {
-        return false;
-    }
-    out = std::chrono::system_clock::from_time_t(epoch);
-    return true;
-}
-
-bool parse_amz_date(std::string_view sv, std::chrono::system_clock::time_point& out) {
-    // Format: YYYYMMDDTHHMMSSZ (16 chars)
-    if (sv.size() != 16 || sv[8] != 'T' || sv[15] != 'Z') {
-        return false;
-    }
-    uint32_t year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
-    if (!parse_uint32(sv.substr(0, 4), year)
-            || !parse_uint32(sv.substr(4, 2), month)
-            || !parse_uint32(sv.substr(6, 2), day)
-            || !parse_uint32(sv.substr(9, 2), hour)
-            || !parse_uint32(sv.substr(11, 2), minute)
-            || !parse_uint32(sv.substr(13, 2), second)) {
-        return false;
-    }
-    return make_utc_time_point(year, month, day, hour, minute, second, out);
-}
-
-bool parse_http_month(std::string_view m, uint32_t& out) noexcept {
-    static constexpr std::array<std::string_view, 12> months{
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    };
-    for (size_t i = 0; i < months.size(); ++i) {
-        if (m == months[i]) {
-            out = static_cast<uint32_t>(i + 1);
-            return true;
-        }
-    }
-    return false;
-}
-
-bool parse_http_date(std::string_view sv, std::chrono::system_clock::time_point& out) {
-    // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT" (29 chars)
-    sv = trim_ascii_whitespace(sv);
-    if (sv.size() != 29 || sv[3] != ',' || sv[4] != ' ' || sv[7] != ' '
-            || sv[11] != ' ' || sv[16] != ' ' || sv[19] != ':' || sv[22] != ':'
-            || sv.substr(25) != " GMT") {
-        return false;
-    }
-    uint32_t day = 0, month = 0, year = 0, hour = 0, minute = 0, second = 0;
-    if (!parse_uint32(sv.substr(5, 2), day)
-            || !parse_http_month(sv.substr(8, 3), month)
-            || !parse_uint32(sv.substr(12, 4), year)
-            || !parse_uint32(sv.substr(17, 2), hour)
-            || !parse_uint32(sv.substr(20, 2), minute)
-            || !parse_uint32(sv.substr(23, 2), second)) {
-        return false;
-    }
-    return make_utc_time_point(year, month, day, hour, minute, second, out);
-}
 
 std::string canonicalize_header_value(std::string_view val) {
     val = trim_ascii_whitespace(val);
@@ -137,118 +54,7 @@ std::string canonicalize_header_value(std::string_view val) {
     return out;
 }
 
-// Strict percent-decoding for query components: leaves '+' literal instead of mapping to ' '.
-// Validates hex escapes first because http::internal::path_decode() does not reject non-hex digits.
-bool percent_decode_query_component(std::string_view in, sstring& out) {
-    for (size_t i = 0; i < in.size(); ++i) {
-        if (in[i] == '%') {
-            if (i + 2 >= in.size()
-                    || !std::isxdigit(static_cast<unsigned char>(in[i + 1]))
-                    || !std::isxdigit(static_cast<unsigned char>(in[i + 2]))) {
-                return false;
-            }
-            i += 2;
-        }
-    }
-    return http::internal::path_decode(in, out);
-}
-
-// Preserves valid %XX escapes (uppercasing hex digits) to avoid double-encoding S3 keys,
-// while encoding any raw non-unreserved bytes other than '/'. Redundant slashes are kept as-is per S3 spec.
-std::string build_canonical_uri(std::string_view raw_url) {
-    const size_t qpos = raw_url.find('?');
-    std::string_view path = (qpos == std::string_view::npos) ? raw_url : raw_url.substr(0, qpos);
-    if (path.empty()) {
-        return "/";
-    }
-
-    std::string out;
-    out.reserve(path.size());
-    for (size_t i = 0; i < path.size(); ++i) {
-        if (path[i] == '%' && i + 2 < path.size()
-                && std::isxdigit(static_cast<unsigned char>(path[i + 1]))
-                && std::isxdigit(static_cast<unsigned char>(path[i + 2]))) {
-            out.push_back('%');
-            out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(path[i + 1]))));
-            out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(path[i + 2]))));
-            i += 2;
-        } else if (path[i] == '/') {
-            out.push_back('/');
-        } else {
-            out += http::internal::url_encode(path.substr(i, 1));
-        }
-    }
-    return out;
-}
-
-std::string build_canonical_query_string(std::string_view raw_url) {
-    const size_t qpos = raw_url.find('?');
-    if (qpos == std::string_view::npos || qpos + 1 >= raw_url.size()) {
-        return {};
-    }
-
-    std::string_view qs = raw_url.substr(qpos + 1);
-    std::vector<sstring> raw_params;
-    boost::split(raw_params, qs, boost::is_any_of("&"));
-
-    std::vector<std::pair<sstring, sstring>> params;
-    params.reserve(raw_params.size());
-    for (const sstring& part : raw_params) {
-        if (part.empty()) {
-            continue;
-        }
-        const std::string_view part_sv = part;
-        const size_t eq = part_sv.find('=');
-        const std::string_view raw_k = (eq == std::string_view::npos) ? part_sv : part_sv.substr(0, eq);
-        const std::string_view raw_v = (eq == std::string_view::npos) ? std::string_view{} : part_sv.substr(eq + 1);
-        sstring dec_k, dec_v;
-        sstring enc_k = percent_decode_query_component(raw_k, dec_k)
-                ? http::internal::url_encode(dec_k)
-                : http::internal::url_encode(raw_k);
-        sstring enc_v = percent_decode_query_component(raw_v, dec_v)
-                ? http::internal::url_encode(dec_v)
-                : http::internal::url_encode(raw_v);
-        params.emplace_back(std::move(enc_k), std::move(enc_v));
-    }
-
-    std::sort(params.begin(), params.end());
-    std::string out;
-    for (size_t i = 0; i < params.size(); ++i) {
-        if (i > 0) {
-            out.push_back('&');
-        }
-        out += params[i].first;
-        out.push_back('=');
-        out += params[i].second;
-    }
-    return out;
-}
-
 } // namespace
-
-bool is_sha256_hex(std::string_view value) noexcept {
-    if (value.size() != 64) {
-        return false;
-    }
-    return std::all_of(value.begin(), value.end(), [] (char c) {
-        return std::isxdigit(static_cast<unsigned char>(c)) != 0;
-    });
-}
-
-bool constant_time_hex_equal(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) {
-        return false;
-    }
-    unsigned char diff = 0;
-    for (size_t i = 0; i < a.size(); ++i) {
-        const auto la = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(a[i])));
-        const auto lb = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(b[i])));
-        // Returning early on first mismatch leaks how many leading characters matched,
-        // turning a brute-force attack on a 64-char hex signature from exponential into linear.
-        diff |= static_cast<unsigned char>(la ^ lb);
-    }
-    return diff == 0;
-}
 
 std::optional<sigv4_error> parse_sigv4_request(
         const http::request& req,

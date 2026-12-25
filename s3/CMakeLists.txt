@@ -20,7 +20,10 @@ target_sources(s3
     server.cc
     service_handler.cc
     sigv4.cc
-    utils.cc
+    util/crypto.cc
+    util/http.cc
+    util/string.cc
+    util/time.cc
     ${cql_grammar_srcs})
 target_include_directories(s3
   PUBLIC

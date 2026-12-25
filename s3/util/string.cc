@@ -1,89 +1,10 @@
-#include "utils.hh"
-#include <array>
+#include "s3/util/string.hh"
+
 #include <cctype>
 #include <charconv>
-#include <cstdio>
-#include <cstring>
-#include <ctime>
-#include <stdexcept>
 #include <vector>
 
-#include <fmt/format.h>
-#include <gnutls/crypto.h>
-
-#include "bytes.hh"
-#include "utils/base64.hh"
-
-namespace s3{
-
-http_op op_from_method(const char *method)
-{
-  if (!method)
-    return OP_UNKNOWN;
-  if (strcmp(method, "GET") == 0)
-    return OP_GET;
-  if (strcmp(method, "PUT") == 0)
-    return OP_PUT;
-  if (strcmp(method, "DELETE") == 0)
-    return OP_DELETE;
-  if (strcmp(method, "HEAD") == 0)
-    return OP_HEAD;
-  if (strcmp(method, "POST") == 0)
-    return OP_POST;
-  if (strcmp(method, "COPY") == 0)
-    return OP_COPY;
-  if (strcmp(method, "OPTIONS") == 0)
-    return OP_OPTIONS;
-
-  return OP_UNKNOWN;
-}
-
-
-int32_t bucket_shard(const seastar::sstring& key, int max_shards) {
-    uint32_t hash = 0;
-    const char *str = key.c_str();
-    int length = key.size();
-	while (length--) {
-		unsigned char c = *str++;
-		hash = (hash + (c << 4) + (c >> 4)) * 11;
-	}
-    hash = hash ^ ((hash & 0xFF) << 24);
-
-    return hash % max_shards;
-}
-
-seastar::sstring format_time_gmt(int64_t nanoseconds){
-    std::chrono::nanoseconds duration(nanoseconds);
-    std::chrono::system_clock::time_point tp(
-        std::chrono::duration_cast<std::chrono::system_clock::duration>(duration)
-    );
-
-    std::time_t time = std::chrono::system_clock::to_time_t(tp);
-    std::tm gmt_time{};
-    gmtime_r(&time, &gmt_time);
-
-    char buffer[100];
-    std::strftime(buffer, sizeof(buffer), "%a, %d %b %Y %H:%M:%S GMT", &gmt_time);
-    return seastar::sstring(buffer);
-}
-
-seastar::sstring format_time_iso8601(int64_t nanoseconds) {
-    std::chrono::nanoseconds duration(nanoseconds);
-    auto secs = std::chrono::duration_cast<std::chrono::seconds>(duration);
-    auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(duration - secs).count();
-    if (millis < 0) {
-        secs -= std::chrono::seconds(1);
-        millis += 1000;
-    }
-    std::time_t time = secs.count();
-    std::tm gmt_time{};
-    gmtime_r(&time, &gmt_time);
-
-    char buf[100];
-    size_t n = std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S", &gmt_time);
-    std::snprintf(buf + n, sizeof(buf) - n, ".%03ldZ", static_cast<long>(millis));
-    return seastar::sstring(buf);
-}
+namespace s3 {
 
 seastar::sstring xml_escape(std::string_view input) {
     std::vector<char> out;
@@ -99,27 +20,6 @@ seastar::sstring xml_escape(std::string_view input) {
             case '"':  push_str("&quot;"); break;
             case '\'': push_str("&apos;"); break;
             default:   out.push_back(c); break;
-        }
-    }
-    return seastar::sstring(out.data(), out.size());
-}
-
-seastar::sstring url_encode_s3(std::string_view input) {
-    static constexpr char hex[] = "0123456789ABCDEF";
-    std::vector<char> out;
-    out.reserve(input.size());
-    for (unsigned char c : input) {
-        if ((c >= 'A' && c <= 'Z') ||
-            (c >= 'a' && c <= 'z') ||
-            (c >= '0' && c <= '9') ||
-            c == '*' || c == '-' || c == '.' || c == '_') {
-            out.push_back(static_cast<char>(c));
-        } else if (c == ' ') {
-            out.push_back('+');
-        } else {
-            out.push_back('%');
-            out.push_back(hex[(c >> 4) & 0xF]);
-            out.push_back(hex[c & 0xF]);
         }
     }
     return seastar::sstring(out.data(), out.size());
@@ -146,6 +46,14 @@ std::string_view trim_ascii_whitespace(std::string_view sv) noexcept {
         sv.remove_suffix(1);
     }
     return sv;
+}
+
+seastar::sstring to_lower_sstring(std::string_view sv) {
+    seastar::sstring out(seastar::sstring::initialized_later(), sv.size());
+    for (size_t i = 0; i < sv.size(); ++i) {
+        out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(sv[i])));
+    }
+    return out;
 }
 
 static bool is_ipv4_format(std::string_view sv) noexcept {
@@ -234,16 +142,6 @@ bool validate_secret_key(std::string_view secret_key) noexcept {
     return true;
 }
 
-seastar::sstring generate_secret_key() {
-    // 30 random bytes encode to exactly 40 Base64 characters with no '=' padding.
-    std::array<uint8_t, 30> raw{};
-    const int ret = gnutls_rnd(GNUTLS_RND_KEY, raw.data(), raw.size());
-    if (ret != 0) {
-        throw std::runtime_error(fmt::format("Failed to generate random secret key ({}): {}", ret, gnutls_strerror(ret)));
-    }
-    return seastar::sstring(base64_encode(bytes_view(reinterpret_cast<const int8_t*>(raw.data()), raw.size())));
-}
-
 std::optional<seastar::sstring> smallest_str_strictly_greater_than(std::string_view prefix) {
     if (prefix.empty()) {
         return std::nullopt;
@@ -274,5 +172,4 @@ bool is_common_prefix_marker(
            && delimiter_pos + delimiter.size() == marker.size();
 }
 
-}
-
+} // namespace s3

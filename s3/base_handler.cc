@@ -9,7 +9,8 @@
 #include "s3/internal/user.hh"
 #include "s3/sigv4.hh"
 #include "types/types.hh"
-#include "utils.hh"
+#include "s3/util/http.hh"
+#include "s3/util/time.hh"
 
 namespace s3 {
 

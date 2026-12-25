@@ -7,7 +7,9 @@
 
 #include "data_dictionary/data_dictionary.hh"
 #include "s3/internal/bucket.hh"
-#include "utils.hh"
+#include "s3/util/http.hh"
+#include "s3/util/string.hh"
+#include "s3/util/time.hh"
 
 namespace s3 {
 

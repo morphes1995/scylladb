@@ -17,7 +17,8 @@
 #include "s3/controller.hh"
 #include "s3/internal/user.hh"
 #include "s3/server.hh"
-#include "s3/utils.hh"
+#include "s3/util/string.hh"
+#include "s3/util/time.hh"
 #include "utils/rjson.hh"
 
 namespace api {

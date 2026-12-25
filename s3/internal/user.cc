@@ -346,4 +346,211 @@ future<create_user_result> create_user(
         });
 }
 
+class mark_user_deleting_cas_request final : public service::cas_request {
+    schema_ptr _schema;
+    shared_ptr<cql3::selection::selection> _selection;
+    partition_key _pk;
+    int64_t _update_time;
+
+    std::optional<mark_user_deleting_status> _status;
+    std::optional<user_info> _existing_info;
+
+public:
+    mark_user_deleting_cas_request(
+            schema_ptr schema,
+            shared_ptr<cql3::selection::selection> selection,
+            partition_key pk,
+            int64_t update_time)
+        : _schema(std::move(schema))
+        , _selection(std::move(selection))
+        , _pk(std::move(pk))
+        , _update_time(update_time) {}
+
+    std::optional<mutation> apply(
+            foreign_ptr<lw_shared_ptr<query::result>> qr,
+            const query::partition_slice& slice,
+            api::timestamp_type ts) override {
+        // apply() may be invoked multiple times under Paxos contention.
+        _status.reset();
+        _existing_info.reset();
+
+        cql3::selection::result_set_builder builder(*_selection, gc_clock::now());
+        query::result_view::consume(*qr, slice,
+            cql3::selection::result_set_builder::visitor(builder, *_schema, *_selection));
+
+        auto result_set = builder.build();
+        if (result_set->empty()) {
+            _status = mark_user_deleting_status::not_found;
+            return std::nullopt;
+        }
+        user_info existing = parse_user_row(*result_set->rows().begin(), *_selection);
+        if (existing.status == user_status::deleting) {
+            _status = mark_user_deleting_status::already_deleting;
+            return std::nullopt;
+        }
+
+        _status = mark_user_deleting_status::ok;
+        _existing_info = std::move(existing);
+        mutation m(_schema, _pk);
+        auto& row = m.partition().clustered_row(*_schema, clustering_key::make_empty());
+        if (const column_definition* cdef = _schema->get_column_definition(to_bytes("status"))) {
+            row.cells().apply(*cdef, atomic_cell::make_live(
+                *cdef->type, ts, short_type->decompose(static_cast<int16_t>(user_status::deleting))));
+        }
+        if (const column_definition* cdef = _schema->get_column_definition(to_bytes("update_time"))) {
+            row.cells().apply(*cdef, atomic_cell::make_live(
+                *cdef->type, ts, long_type->decompose(_update_time)));
+        }
+        return m;
+    }
+
+    std::optional<mark_user_deleting_status> status() const noexcept { return _status; }
+    std::optional<user_info> take_existing_info() noexcept { return std::move(_existing_info); }
+};
+
+static future<mark_user_deleting_result> mark_user_deleting_on_host_shard(
+        service::storage_proxy& proxy,
+        sstring user_id,
+        int64_t update_time) {
+    schema_ptr schema = get_user_metadata_schema(proxy);
+    partition_key pk = make_user_pk(user_id);
+    shared_ptr<cql3::selection::selection> selection;
+    auto read_cmd = make_single_partition_cas_read_cmd(proxy, schema, selection);
+    auto cas_req = seastar::make_shared<mark_user_deleting_cas_request>(
+        schema, std::move(selection), pk, update_time);
+
+    const bool applied = co_await execute_single_partition_cas(
+        proxy, schema, pk, std::move(read_cmd), cas_req);
+    const auto status = *cas_req->status();
+    if (status == mark_user_deleting_status::ok) {
+        SCYLLA_ASSERT(applied);
+        auto existing_info = cas_req->take_existing_info();
+        ulogger.debug("marked user[{}] id={} status=deleting successfully", user_id, existing_info->id);
+        co_return mark_user_deleting_result{
+            .status = status,
+            .old_user_info = std::move(existing_info),
+        };
+    }
+
+    SCYLLA_ASSERT(!applied);
+    co_return mark_user_deleting_result{.status = status};
+}
+
+future<mark_user_deleting_result> mark_user_deleting(
+        service::storage_proxy& proxy,
+        const sstring& user_id,
+        std::optional<smp_service_group> ssg) {
+    const int64_t update_time = object_version_clock::now();
+    schema_ptr schema = get_user_metadata_schema(proxy);
+    partition_key pk = make_user_pk(user_id);
+    return invoke_on_cas_shard(
+        proxy, schema, pk, ssg,
+        [user_id, update_time] (service::storage_proxy& local_proxy) {
+            return mark_user_deleting_on_host_shard(local_proxy, user_id, update_time);
+        });
+}
+
+class finalize_user_cas_request final : public service::cas_request {
+    schema_ptr _schema;
+    shared_ptr<cql3::selection::selection> _selection;
+    partition_key _pk;
+    utils::UUID _expected_id;
+    bool _is_delete; // true deletes the user row; false restores status to _restore_status
+    user_status _restore_status;
+    int64_t _update_time;
+
+public:
+    finalize_user_cas_request(
+            schema_ptr schema,
+            shared_ptr<cql3::selection::selection> selection,
+            partition_key pk,
+            utils::UUID expected_id,
+            bool is_delete,
+            user_status restore_status,
+            int64_t update_time)
+        : _schema(std::move(schema))
+        , _selection(std::move(selection))
+        , _pk(std::move(pk))
+        , _expected_id(expected_id)
+        , _is_delete(is_delete)
+        , _restore_status(restore_status)
+        , _update_time(update_time) {}
+
+    std::optional<mutation> apply(
+            foreign_ptr<lw_shared_ptr<query::result>> qr,
+            const query::partition_slice& slice,
+            api::timestamp_type ts) override {
+
+        cql3::selection::result_set_builder builder(*_selection, gc_clock::now());
+        query::result_view::consume(
+            *qr,
+            slice,
+            cql3::selection::result_set_builder::visitor(builder, *_schema, *_selection));
+
+        auto result_set = builder.build();
+        if (result_set->empty()) {
+            // already deleted
+            return std::nullopt;
+        }
+        user_info existing = parse_user_row(*result_set->rows().begin(), *_selection);
+        if (existing.id != _expected_id || existing.status != user_status::deleting) {
+            // we race failed in concurrent user update
+            return std::nullopt;
+        }
+
+        mutation m(_schema, _pk);
+        if (_is_delete) {
+            // delete row
+            m.partition().apply(tombstone(ts, gc_clock::now()));
+        } else {
+            // restore the user status back
+            auto& row = m.partition().clustered_row(*_schema, clustering_key::make_empty());
+            if (const column_definition* cdef = _schema->get_column_definition(to_bytes("status"))) {
+                row.cells().apply(*cdef, atomic_cell::make_live(
+                    *cdef->type, ts, short_type->decompose(static_cast<int16_t>(_restore_status))));
+            }
+            if (const column_definition* cdef = _schema->get_column_definition(to_bytes("update_time"))) {
+                row.cells().apply(*cdef, atomic_cell::make_live(
+                    *cdef->type, ts, long_type->decompose(_update_time)));
+            }
+        }
+        return m;
+    }
+};
+
+static future<bool> finalize_user_cas_on_host_shard(
+        service::storage_proxy& proxy,
+        sstring user_id,
+        utils::UUID user_uuid,
+        bool is_delete,
+        user_status restore_status,
+        int64_t update_time) {
+    schema_ptr schema = get_user_metadata_schema(proxy);
+    partition_key pk = make_user_pk(user_id);
+    shared_ptr<cql3::selection::selection> selection;
+    auto read_cmd = make_single_partition_cas_read_cmd(proxy, schema, selection);
+    auto cas_req = seastar::make_shared<finalize_user_cas_request>(
+        schema, std::move(selection), pk, user_uuid, is_delete, restore_status, update_time);
+    co_return co_await execute_single_partition_cas(
+        proxy, schema, pk, std::move(read_cmd), std::move(cas_req));
+}
+
+future<bool> finalize_delete_user(
+        service::storage_proxy& proxy,
+        const sstring& user_id,
+        const utils::UUID& user_uuid,
+        bool is_delete,
+        user_status restore_status,
+        std::optional<smp_service_group> ssg) {
+    const int64_t update_time = object_version_clock::now();
+    schema_ptr schema = get_user_metadata_schema(proxy);
+    partition_key pk = make_user_pk(user_id);
+    return invoke_on_cas_shard(
+        proxy, schema, pk, ssg,
+        [user_id, user_uuid, is_delete, restore_status, update_time] (service::storage_proxy& local_proxy) {
+            return finalize_user_cas_on_host_shard(
+                local_proxy, user_id, user_uuid, is_delete, restore_status, update_time);
+        });
+}
+
 } // namespace s3::internal

@@ -59,6 +59,7 @@ public:
     seastar::future<internal::create_user_result> create_user(internal::create_user_params params);
     seastar::future<std::optional<internal::user_info>> get_user(seastar::sstring user_id);
     seastar::future<std::vector<seastar::sstring>> list_users();
+    seastar::future<> delete_user(seastar::sstring user_id);
 };
 
 } // namespace s3

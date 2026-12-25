@@ -104,6 +104,10 @@ public:
     rjson::value get(sstring path) {
         return do_request("GET", std::move(path));
     }
+
+    rjson::value del(sstring path) {
+        return do_request("DELETE", std::move(path));
+    }
 };
 
 sstring get_required_uid(const bpo::variables_map& vm) {
@@ -155,6 +159,14 @@ void user_list_operation(s3_admin_rest_client& client, const bpo::variables_map&
     fmt::print("{}\n", rjson::print(res));
 }
 
+void user_delete_operation(s3_admin_rest_client& client, const bpo::variables_map& vm) {
+    const sstring uid = get_required_uid(vm);
+
+    const sstring path = format("/s3_admin/users/{}", http::internal::url_encode(uid));
+    const auto res = client.del(path);
+    fmt::print("{}\n", rjson::print(res));
+}
+
 // Note: avoid '-h' here because tool_app_template already reserves '--help,-h'.
 const std::vector<operation_option> global_options{
     typed_option<sstring>("host", "localhost", "the hostname or ip address of the ScyllaDB node"),
@@ -175,7 +187,7 @@ const std::map<operation, operation_with_suboperation_funcs>& get_operations_wit
             {
                 "user",
                 "Manage S3 users",
-                "Create and inspect S3 users stored in s3.user_metadata.",
+                "Create, inspect, and delete S3 users stored in s3.user_metadata.",
                 {},
                 {},
                 {// subcommands
@@ -215,6 +227,17 @@ const std::map<operation, operation_with_suboperation_funcs>& get_operations_wit
                         },
                         {},
                     },
+                    {
+                        "delete",
+                        "Delete an S3 user",
+                        "Deletes an S3 user who owns zero buckets and outputs the result as JSON.",
+                        {
+                            typed_option<>("json", "Output result as JSON (always enabled)"),
+                        },
+                        {
+                            typed_option<sstring>("uid", "Unique user ID (S3 AccessKeyId)", 1),
+                        },
+                    },
                 }, // end of subcommands
             },
             {
@@ -223,6 +246,7 @@ const std::map<operation, operation_with_suboperation_funcs>& get_operations_wit
                     {"create", {user_create_operation, {}}},
                     {"info", {user_info_operation, {}}},
                     {"list", {user_list_operation, {}}},
+                    {"delete", {user_delete_operation, {}}},
                 },
             },
         },
@@ -264,7 +288,8 @@ R"(scylla-{} - a command-line tool to administer S3 resources
 
 scylla s3 user create <uid> [OPTIONS]
 scylla s3 user info <uid> [--json]
-scylla s3 user list [--json])";
+scylla s3 user list [--json]
+scylla s3 user delete <uid> [--json])";
 
     tool_app_template::config app_cfg{
         .name = app_name,

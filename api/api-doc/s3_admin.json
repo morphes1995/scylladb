@@ -73,6 +73,25 @@
               "paramType": "path"
             }
           ]
+        },
+        {
+          "method": "DELETE",
+          "summary": "Delete an S3 user (only when the user owns zero buckets)",
+          "type": "string",
+          "nickname": "delete_user",
+          "produces": [
+            "application/json"
+          ],
+          "parameters": [
+            {
+              "name": "uid",
+              "description": "Unique user ID (S3 AccessKeyId)",
+              "required": true,
+              "allowMultiple": false,
+              "type": "string",
+              "paramType": "path"
+            }
+          ]
         }
       ]
     }

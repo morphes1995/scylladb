@@ -212,12 +212,31 @@ void set_s3_admin(http_context& ctx, routes& r, s3::controller& ctl) {
 
         co_return raw_json_reply(rjson::print(arr));
     });
+
+    s3a::delete_user.set(r, [&ctl] (std::unique_ptr<http::request> req) -> future<json::json_return_type> {
+        sstring uid = req->get_path_param("uid");
+        if (uid.empty()) {
+            throw httpd::bad_param_exception("Missing or invalid path parameter 'uid'.");
+        }
+
+        try {
+            co_await get_running_server(ctl).admin().delete_user(uid);
+        } catch (const s3::admin_error& e) {
+            rethrow_as_http_exception(e);
+        }
+
+        rjson::value obj = rjson::empty_object();
+        rjson::add(obj, "user_id", rjson::from_string(uid));
+        rjson::add(obj, "deleted", true);
+        co_return raw_json_reply(rjson::print(obj));
+    });
 }
 
 void unset_s3_admin(http_context& ctx, routes& r) {
     s3a::create_user.unset(r);
     s3a::get_user.unset(r);
     s3a::list_users.unset(r);
+    s3a::delete_user.unset(r);
 }
 
 } // namespace api

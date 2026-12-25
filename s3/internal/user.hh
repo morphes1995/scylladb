@@ -90,4 +90,34 @@ seastar::future<create_user_result> create_user(
         const create_user_params& params,
         std::optional<seastar::smp_service_group> ssg = std::nullopt);
 
+enum class mark_user_deleting_status {
+    ok,
+    not_found,
+    already_deleting,
+};
+
+struct mark_user_deleting_result {
+    mark_user_deleting_status status = mark_user_deleting_status::not_found;
+    std::optional<user_info> old_user_info;
+};
+
+// Atomically transitions a user from `active` or `suspended` to `deleting` using LWT.
+// Automatically forwards to the owning shard required by storage_proxy::cas().
+seastar::future<mark_user_deleting_result> mark_user_deleting(
+        service::storage_proxy& proxy,
+        const seastar::sstring& user_id,
+        std::optional<seastar::smp_service_group> ssg = std::nullopt);
+
+// Atomically finalizes a user currently in `deleting` state using LWT,
+// guarded by `user_uuid` and `status == deleting`.
+// When `is_delete` is true, deletes the user row from s3.user_metadata;
+// when `is_delete` is false, restores status back to `restore_status`.
+seastar::future<bool> finalize_delete_user(
+        service::storage_proxy& proxy,
+        const seastar::sstring& user_id,
+        const utils::UUID& user_uuid,
+        bool is_delete,
+        user_status restore_status,
+        std::optional<seastar::smp_service_group> ssg = std::nullopt);
+
 } // namespace s3::internal

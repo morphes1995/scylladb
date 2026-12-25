@@ -4,6 +4,7 @@
 
 #include "s3/api_admin.hh"
 
+#include <exception>
 #include <stdexcept>
 #include <utility>
 
@@ -11,6 +12,7 @@
 #include <seastar/core/coroutine.hh>
 
 #include "log.hh"
+#include "s3/internal/bucket.hh"
 #include "s3/util/crypto.hh"
 #include "s3/util/string.hh"
 
@@ -92,6 +94,79 @@ future<std::vector<sstring>> api_admin::list_users() {
 
     auto user_ids = co_await internal::list_users(_proxy);
     co_return user_ids;
+}
+
+future<> api_admin::delete_user(sstring user_id) {
+    auto guard = enter_op(op_kind::write);
+
+    if (!validate_user_id(user_id)) {
+        throw admin_error(admin_error_code::bad_request,
+                fmt::format("Invalid user_id '{}'.", user_id));
+    }
+
+    // Phase 0: Fast-fail bucket ownership precheck before flipping status to `deleting`,
+    // avoiding Paxos LWT disruption when the user still owns buckets.
+    if (co_await internal::has_buckets_for_owner(_proxy, user_id)) {
+        throw admin_error(admin_error_code::conflict,
+                fmt::format("S3 user '{}' owns one or more buckets and cannot be deleted.", user_id));
+    }
+
+    // Phase 1: Atomically mark user status active/suspended -> deleting via LWT.
+    auto mark_res = co_await internal::mark_user_deleting(_proxy, user_id, _ssg);
+    switch (mark_res.status) {
+        case internal::mark_user_deleting_status::ok:
+            break;
+        case internal::mark_user_deleting_status::not_found:
+            throw admin_error(admin_error_code::not_found,
+                    fmt::format("S3 user '{}' does not exist.", user_id));
+        case internal::mark_user_deleting_status::already_deleting:
+            throw admin_error(admin_error_code::conflict,
+                    fmt::format("S3 user '{}' is already being deleted.", user_id));
+    }
+    const auto& old_user_info = *mark_res.old_user_info;
+
+    // Phase 2 & 3: Re-verify the user owns no buckets after marking status=deleting.
+    // TODO: Once user cache is implemented, invalidate the cached entry across all cluster
+    // nodes and drain in-flight requests before checking bucket ownership.
+    bool has_buckets = true;
+    std::exception_ptr check_err;
+    try {
+        has_buckets = co_await internal::has_buckets_for_owner(_proxy, user_id);
+    } catch (...) {
+        check_err = std::current_exception();
+        alogger.error("error while checking buckets owned by user '{}' (id={}): {}",
+                user_id, old_user_info.id, check_err);
+    }
+
+    // Phase 4: Delete user (only if check succeeded and user owns zero buckets),
+    // or restore status back to its previous value (active or suspended).
+    const bool is_delete = !check_err && !has_buckets;
+    bool applied = false;
+    try {
+        applied = co_await internal::finalize_delete_user(
+                _proxy, user_id, old_user_info.id, is_delete, old_user_info.status, _ssg);
+    } catch (...) {
+        if (check_err) {
+            alogger.error("error while rolling back user '{}' (id={}) after failed bucket check: {}",
+                    user_id, old_user_info.id, std::current_exception());
+            std::rethrow_exception(check_err);
+        }
+        throw;
+    }
+    // TODO: Re-invalidate the user cache entry across all cluster nodes after delete or rollback.
+
+    if (check_err) {
+        std::rethrow_exception(check_err);
+    }
+    if (has_buckets) {
+        throw admin_error(admin_error_code::conflict,
+                fmt::format("S3 user '{}' owns one or more buckets and cannot be deleted.", user_id));
+    }
+    if (!applied) {
+        throw admin_error(admin_error_code::conflict,
+                fmt::format("A conflicting conditional operation is currently in progress against S3 user '{}'.", user_id));
+    }
+    alogger.info("Deleted S3 user '{}' (id={})", user_id, old_user_info.id);
 }
 
 } // namespace s3

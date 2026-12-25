@@ -56,6 +56,12 @@ seastar::future<std::optional<bucket_info>> get_bucket(
 // Lists all buckets (including deleting buckets) from s3.bucket_metadata sorted lexicographically by name.
 seastar::future<std::vector<bucket_info>> list_buckets(service::storage_proxy& proxy);
 
+// Returns true if `owner` owns at least one bucket row (active or deleting) in s3.bucket_metadata.
+// Stops paging as soon as a match is found. todo secondary index to speed up
+seastar::future<bool> has_buckets_for_owner(
+    service::storage_proxy& proxy,
+    const seastar::sstring& owner);
+
 // Atomically creates a bucket using LWT (storage_proxy::cas) if it does not already exist.
 // Automatically forwards to the owning shard required by storage_proxy::cas().
 seastar::future<create_bucket_result> create_bucket(

@@ -171,6 +171,62 @@ future<std::vector<bucket_info>> list_buckets(service::storage_proxy& proxy) {
     co_return buckets;
 }
 
+future<bool> has_buckets_for_owner(service::storage_proxy& proxy, const sstring& owner) {
+    schema_ptr schema = get_bucket_metadata_schema(proxy);
+    const column_definition* owner_col = schema->get_column_definition(to_bytes("owner"));
+    SCYLLA_ASSERT(owner_col);
+    auto selection = cql3::selection::selection::for_columns(schema, {owner_col});
+    query::partition_slice partition_slice(
+        {query::clustering_range::make_open_ended_both_sides()},
+        {},
+        {owner_col->id},
+        selection->get_query_options());
+    const auto max_result_size = proxy.get_max_result_size(partition_slice);
+
+    auto read_cmd = ::make_lw_shared<query::read_command>(
+        schema->id(),
+        schema->version(),
+        std::move(partition_slice),
+        max_result_size,
+        query::tombstone_limit(proxy.get_tombstone_limit()));
+
+    dht::partition_range_vector ranges{dht::partition_range::make_open_ended_both_sides()};
+    service::query_state qs(service::client_state::for_internal_calls(), empty_service_permit());
+    cql3::query_options options(
+        cql3::default_cql_config,
+        db::consistency_level::LOCAL_QUORUM,
+        std::optional<std::vector<sstring_view>>(),
+        std::vector<cql3::raw_value>(),
+        true,
+        cql3::query_options::specific_options::DEFAULT);
+
+    auto pager = service::pager::query_pagers::pager(
+        proxy, schema, selection, qs, options, std::move(read_cmd), std::move(ranges));
+
+    const auto now = gc_clock::now();
+    const auto& cfg = proxy.local_db().get_config();
+    const auto timeout = db::timeout_clock::now() + std::chrono::milliseconds(cfg.range_request_timeout_in_ms());
+    constexpr uint32_t page_size = 1024;
+
+    while (!pager->is_exhausted()) {
+        cql3::selection::result_set_builder rs_builder(*selection, now);
+        co_await pager->fetch_page(rs_builder, page_size, now, timeout);
+        auto rs = rs_builder.build();
+        for (const auto& row : rs->rows()) {
+            if (!row.empty() && row[0]) {
+                bool matched = false;
+                row[0]->with_linearized([&] (bytes_view c) {
+                    matched = (value_cast<sstring>(utf8_type->deserialize(c)) == owner);
+                });
+                if (matched) {
+                    co_return true;
+                }
+            }
+        }
+    }
+    co_return false;
+}
+
 
 template <typename Fn>
 static auto invoke_on_bucket_cas_shard(

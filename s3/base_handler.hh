@@ -52,12 +52,11 @@ protected:
     virtual bool needs_bucket_write_tracking(const s3_req_state& req_state) const noexcept { return false; }
 
     future<std::optional<s3_op_handle_result>> authenticate(s3_req_state& req_state);
-    future<std::optional<s3_op_handle_result>> check_bucket_acl(const s3_req_state& req_state);
+    future<std::optional<s3_op_handle_result>> check_bucket_permission(const s3_req_state& req_state);
     // Verifies the bucket exists, rejecting non-read ops when its status is not active.
     // Returns std::nullopt on success or an error response otherwise, populating `info_out` if non-null.
     future<std::optional<s3_op_handle_result>> get_bucket_info(
         const sstring& bucket,
-        bool is_write,
         internal::bucket_info_ptr* info_out = nullptr);
 
     template <typename Fn>

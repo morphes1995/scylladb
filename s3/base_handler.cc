@@ -74,13 +74,27 @@ base_handler::pre_handle(s3_req_state& req_state) {
         co_return auth_err;
     }
 
+    if (req_state.auth.user->status == internal::user_status::suspended) {
+        co_return make_error_result(
+            reply::status_type::forbidden,
+            "AccessDenied",
+            format("Access Denied, user status: {}",
+                   internal::user_status_to_string(req_state.auth.user->status)));
+    }
+    if (is_write_op(req_state.op) && req_state.auth.user->status == internal::user_status::deleting) {
+        co_return make_error_result(
+            reply::status_type::forbidden,
+            "AccessDenied",
+            format("Write op Access Denied, user status: {}",
+                   internal::user_status_to_string(req_state.auth.user->status)));
+    }
+
     if (needs_bucket_check(req_state)) {
-        if (auto bucket_err = co_await get_bucket_info(
-                req_state.bucket, kind == op_kind::write, &req_state.bucket_info)) {
+        if (auto bucket_err = co_await get_bucket_info(req_state.bucket, &req_state.bucket_info)) {
             co_return bucket_err;
         }
 
-        if (auto acl_err = co_await check_bucket_acl(req_state)) {
+        if (auto acl_err = co_await check_bucket_permission(req_state)) {
             co_return acl_err;
         }
     }
@@ -114,12 +128,6 @@ base_handler::authenticate(s3_req_state& req_state) {
             "InvalidAccessKeyId",
             "The AWS Access Key Id you provided does not exist in our records.");
     }
-    if (user->status != internal::user_status::active) {
-        co_return make_error_result(
-            reply::status_type::forbidden,
-            "AccessDenied",
-            format("Access Denied, user status: {}", internal::user_status_to_string(user->status)));
-    }
 
     if (auto verify_err = verify_sigv4_signature(*req_state.req, sigv4_req, user->secret_key)) {
         co_return make_error_result(verify_err->status, verify_err->code, verify_err->message);
@@ -135,7 +143,7 @@ base_handler::authenticate(s3_req_state& req_state) {
 }
 
 future<std::optional<s3_op_handle_result>>
-base_handler::check_bucket_acl(const s3_req_state& req_state) {
+base_handler::check_bucket_permission(const s3_req_state& req_state) {
     if (!req_state.auth.authenticated) {
         co_return make_error_result(
             reply::status_type::forbidden,
@@ -148,11 +156,20 @@ base_handler::check_bucket_acl(const s3_req_state& req_state) {
             "AccessDenied",
             "Access Denied. bucket not found");
     }
+
+    if (is_write_op(req_state.op)
+        && req_state.bucket_info->status != internal::bucket_status::active) {
+        co_return make_error_result(
+            http::reply::status_type::forbidden,
+            "Operation not allowed",
+            ::format("Write operation on deleting bucket {} is not allowed", req_state.bucket_info->name));
+    }
+
     co_return std::nullopt;
 }
 
 future<std::optional<s3_op_handle_result>>
-base_handler::get_bucket_info(const sstring& bucket, bool is_write, internal::bucket_info_ptr* info_out) {
+base_handler::get_bucket_info(const sstring& bucket, internal::bucket_info_ptr* info_out) {
     internal::bucket_info_ptr bucket_ptr;
     try {
         bucket_ptr = co_await _bucket_cache.get(bucket);
@@ -168,13 +185,6 @@ base_handler::get_bucket_info(const sstring& bucket, bool is_write, internal::bu
             http::reply::status_type::not_found,
             "NoSuchBucket",
             ::format("The specified bucket {} does not exist", bucket));
-    }
-
-    if (is_write && bucket_ptr->status != internal::bucket_status::active) {
-        co_return make_error_result(
-            http::reply::status_type::forbidden,
-            "Operation not allowed",
-            ::format("Write operation on deleting bucket {} is not allowed", bucket));
     }
 
     if (info_out) {

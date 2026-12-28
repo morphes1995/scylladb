@@ -20,6 +20,7 @@ namespace s3 {
 
 class bucket_cache;
 class op_tracker;
+class user_cache;
 
 class server {
     static constexpr size_t content_length_limit = 16*MB;
@@ -28,6 +29,7 @@ class server {
     qos::service_level_controller& _sl_controller;
     op_tracker& _op_tracker;
     bucket_cache& _bucket_cache;
+    user_cache& _user_cache;
     std::optional<seastar::smp_service_group> _ssg;
     api_admin _api_admin;
     utils::small_vector<std::reference_wrapper<seastar::httpd::http_server>, 2> _enabled_servers;
@@ -38,6 +40,7 @@ public:
            qos::service_level_controller& sl_controller,
            op_tracker& op_tracker,
            bucket_cache& cache,
+           user_cache& user_cache,
            std::optional<seastar::smp_service_group> ssg = std::nullopt);
 
     future<> init(net::inet_address addr, std::optional<uint16_t> port);

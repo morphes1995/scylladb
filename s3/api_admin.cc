@@ -13,6 +13,7 @@
 
 #include "log.hh"
 #include "s3/internal/bucket.hh"
+#include "s3/user_cache.hh"
 #include "s3/util/crypto.hh"
 #include "s3/util/string.hh"
 
@@ -64,6 +65,7 @@ future<internal::create_user_result> api_admin::create_user(internal::create_use
     auto res = co_await internal::create_user(_proxy, params, _ssg);
     switch (res.status) {
         case internal::create_user_status::created:
+            co_await _user_cache.invalidate_cluster(res.info.user_id);
             alogger.info("Created S3 user '{}' (id={}, role={})",
                     res.info.user_id, res.info.id, internal::user_role_to_string(res.info.role));
             co_return res;
@@ -125,20 +127,20 @@ future<> api_admin::delete_user(sstring user_id) {
     }
     const auto& old_user_info = *mark_res.old_user_info;
 
-    // Phase 2 & 3: Re-verify the user owns no buckets after marking status=deleting.
-    // TODO: Once user cache is implemented, invalidate the cached entry across all cluster
-    // nodes and drain in-flight requests before checking bucket ownership.
+    // Phase 2 & 3: Invalidate cached user state, drain in-flight writes across all nodes,
+    // then re-verify the user owns zero buckets.
     bool has_buckets = true;
     std::exception_ptr check_err;
     try {
+        co_await _user_cache.invalidate_cluster(user_id, user_cache::default_drain_timeout);
         has_buckets = co_await internal::has_buckets_for_owner(_proxy, user_id);
     } catch (...) {
         check_err = std::current_exception();
-        alogger.error("error while checking buckets owned by user '{}' (id={}): {}",
+        alogger.error("error while draining and checking buckets owned by user '{}' (id={}): {}",
                 user_id, old_user_info.id, check_err);
     }
 
-    // Phase 4: Delete user (only if check succeeded and user owns zero buckets),
+    // Phase 4: Delete user (only if drain + check succeeded and user owns zero buckets),
     // or restore status back to its previous value (active or suspended).
     const bool is_delete = !check_err && !has_buckets;
     bool applied = false;
@@ -147,13 +149,24 @@ future<> api_admin::delete_user(sstring user_id) {
                 _proxy, user_id, old_user_info.id, is_delete, old_user_info.status, _ssg);
     } catch (...) {
         if (check_err) {
-            alogger.error("error while rolling back user '{}' (id={}) after failed bucket check: {}",
+            alogger.error("error while rolling back user '{}' (id={}) after failed drain/bucket check: {}",
                     user_id, old_user_info.id, std::current_exception());
             std::rethrow_exception(check_err);
         }
         throw;
     }
-    // TODO: Re-invalidate the user cache entry across all cluster nodes after delete or rollback.
+    // Re-invalidate the user cache entry across all cluster nodes,
+    // because the user is either deleted or status changed.
+    try {
+        co_await _user_cache.invalidate_cluster(user_id);
+    } catch (...) {
+        if (check_err) {
+            alogger.error("error while re-invalidating user '{}' (id={}) cache after rollback: {}",
+                    user_id, old_user_info.id, std::current_exception());
+            std::rethrow_exception(check_err);
+        }
+        throw;
+    }
 
     if (check_err) {
         std::rethrow_exception(check_err);

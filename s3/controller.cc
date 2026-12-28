@@ -13,6 +13,7 @@
 #include "message/messaging_service.hh"
 #include "s3/bucket_cache.hh"
 #include "s3/op_tracker.hh"
+#include "s3/user_cache.hh"
 #include "s3/internal/schema.hh"
 #include "service/migration_manager.hh"
 #include "service/qos/service_level_controller.hh"
@@ -80,19 +81,29 @@ future<> controller::start_server() {
 
         _op_tracker.start().get();
         _bucket_cache.start(std::ref(_proxy), std::ref(_op_tracker), std::ref(_gossiper), std::ref(_ms)).get();
+        _user_cache.start(std::ref(_proxy), std::ref(_op_tracker), std::ref(_gossiper), std::ref(_ms)).get();
         _ms_handlers_registered = true;
         _ms.invoke_on_all([this] (netw::messaging_service& ms) {
-            auto& cache = _bucket_cache.local();
-            ms.register_s3_bucket_cache_invalidate([&cache] (const rpc::client_info&, sstring bucket, uint64_t drain_timeout_ms) -> future<> {
+            auto& bcache = _bucket_cache.local();
+            ms.register_s3_bucket_cache_invalidate([&bcache] (const rpc::client_info&, sstring bucket, uint64_t drain_timeout_ms) -> future<> {
                 // rpc server side handle func
                 std::optional<lowres_clock::time_point> deadline;
                 if (drain_timeout_ms > 0) {
                     deadline = lowres_clock::now() + std::chrono::milliseconds(drain_timeout_ms);
                 }
-                return cache.invalidate_all_shards(bucket, deadline);
+                return bcache.invalidate_all_shards(bucket, deadline);
+            });
+            auto& ucache = _user_cache.local();
+            ms.register_s3_user_cache_invalidate([&ucache] (const rpc::client_info&, sstring user_id, uint64_t drain_timeout_ms) -> future<> {
+                // rpc server side handle func
+                std::optional<lowres_clock::time_point> deadline;
+                if (drain_timeout_ms > 0) {
+                    deadline = lowres_clock::now() + std::chrono::milliseconds(drain_timeout_ms);
+                }
+                return ucache.invalidate_all_shards(user_id, deadline);
             });
         }).get();
-        _server.start(std::ref(_proxy), std::ref(_sl_controller), std::ref(_op_tracker), std::ref(_bucket_cache), *_ssg).get();
+        _server.start(std::ref(_proxy), std::ref(_sl_controller), std::ref(_op_tracker), std::ref(_bucket_cache), std::ref(_user_cache), *_ssg).get();
 
         // Note: from this point on, if start_server() throws for any reason,
         // it must first call stop_server() to stop the executor and server
@@ -137,10 +148,13 @@ future<> controller::stop_server() {
         _server.stop().get();
         if (_ms_handlers_registered) {
             _ms.invoke_on_all([] (netw::messaging_service& ms) {
-                return ms.unregister_s3_bucket_cache_invalidate();
+                return ms.unregister_s3_bucket_cache_invalidate().then([&ms] {
+                    return ms.unregister_s3_user_cache_invalidate();
+                });
             }).get();
             _ms_handlers_registered = false;
         }
+        _user_cache.stop().get();
         _bucket_cache.stop().get();
         _op_tracker.stop().get();
         _listen_addresses.clear();

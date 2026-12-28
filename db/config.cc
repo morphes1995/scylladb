@@ -1130,6 +1130,15 @@ db::config::config(std::shared_ptr<db::extensions> exts)
     , s3_bucket_cache_max_entries(this, "s3_bucket_cache_max_entries", liveness::LiveUpdate, value_status::Used, 1024,
         "Maximum number of S3 bucket metadata entries cached per shard. "
         "Must have a non-zero value if s3_bucket_cache_expiry_in_ms is non-zero.")
+    , s3_user_cache_expiry_in_ms(this, "s3_user_cache_expiry_in_ms", liveness::LiveUpdate, value_status::Used, 90000,
+        "How long S3 user metadata entries remain valid in the per-shard user cache (in milliseconds). "
+        "An entry is evicted if it has not been read or refreshed within this duration. Setting this property to 0 disables user caching.")
+    , s3_user_cache_refresh_in_ms(this, "s3_user_cache_refresh_in_ms", liveness::LiveUpdate, value_status::Used, 30000,
+        "Background refresh interval (in milliseconds) for cached S3 user metadata entries when user caching is enabled. "
+        "If s3_user_cache_expiry_in_ms is non-zero, this property must also be non-zero (recommended <= 1/3 of expiry).")
+    , s3_user_cache_max_entries(this, "s3_user_cache_max_entries", liveness::LiveUpdate, value_status::Used, 1024,
+        "Maximum number of S3 user metadata entries cached per shard. "
+        "Must have a non-zero value if s3_user_cache_expiry_in_ms is non-zero.")
 
     , blob_size_mb(this, "blob_size_mb", value_status::Used, 2048, "specify blob file max size in mb")
     , max_reserve_blobs(this, "max_reserve_blobs", value_status::Used, 4, "specify max blobs count pre-created for use")

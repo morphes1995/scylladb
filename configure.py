@@ -1297,6 +1297,7 @@ s3 = [
     's3/service_handler.cc',
     's3/server.cc',
     's3/sigv4.cc',
+    's3/user_cache.cc',
     's3/util/crypto.cc',
     's3/util/http.cc',
     's3/util/string.cc',

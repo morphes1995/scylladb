@@ -106,6 +106,11 @@ bool bucket_handler::needs_bucket_check(const s3_req_state& req_state) const noe
     return true;
 }
 
+bool bucket_handler::needs_bucket_tracking(const s3_req_state& req_state) const noexcept {
+    // drain_bucket() is called by DeleteBucket, so DeleteBucket must not be tracked
+    return req_state.op != OP_DELETE;
+}
+
 future<s3_op_handle_result>
 bucket_handler::do_handle(s3_req_state& req_state) {
     switch (req_state.op) {

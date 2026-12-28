@@ -203,7 +203,8 @@ enum class messaging_verb : int32_t {
     JOIN_NODE_QUERY = 73,
     TASKS_GET_CHILDREN = 74,
     S3_BUCKET_CACHE_INVALIDATE = 75,
-    LAST = 76,
+    S3_USER_CACHE_INVALIDATE = 76,
+    LAST = 77,
 };
 
 } // namespace netw
@@ -518,6 +519,13 @@ public:
     void register_s3_bucket_cache_invalidate(std::function<future<> (const rpc::client_info& cinfo, sstring bucket, uint64_t drain_timeout_ms)>&& func);
     future<> unregister_s3_bucket_cache_invalidate();
     future<> send_s3_bucket_cache_invalidate(msg_addr id, sstring bucket, uint64_t drain_timeout_ms, clock_type::duration rpc_timeout);
+
+    // Wrapper for S3_USER_CACHE_INVALIDATE
+    // When drain_timeout_ms == 0, invalidates cached user entries only;
+    // when drain_timeout_ms > 0, invalidates cached entries and drains in-flight user writes.
+    void register_s3_user_cache_invalidate(std::function<future<> (const rpc::client_info& cinfo, sstring user_id, uint64_t drain_timeout_ms)>&& func);
+    future<> unregister_s3_user_cache_invalidate();
+    future<> send_s3_user_cache_invalidate(msg_addr id, sstring user_id, uint64_t drain_timeout_ms, clock_type::duration rpc_timeout);
 
     void foreach_server_connection_stats(std::function<void(const rpc::client_info&, const rpc::stats&)>&& f) const;
 

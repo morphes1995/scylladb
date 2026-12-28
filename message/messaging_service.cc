@@ -651,6 +651,7 @@ static constexpr unsigned do_get_rpc_client_idx(messaging_verb verb) {
     case messaging_verb::DIRECT_FD_PING:
     case messaging_verb::RAFT_PULL_SNAPSHOT:
     case messaging_verb::S3_BUCKET_CACHE_INVALIDATE:
+    case messaging_verb::S3_USER_CACHE_INVALIDATE:
         return 2;
     case messaging_verb::MUTATION_DONE:
     case messaging_verb::MUTATION_FAILED:
@@ -1376,6 +1377,19 @@ future<> messaging_service::send_s3_bucket_cache_invalidate(msg_addr id, sstring
                                                             uint64_t drain_timeout_ms, /* 0 = invalidate only; >0 = remote bucket drain timeout */
                                                             clock_type::duration rpc_timeout /* RPC transport/reply timeout */) {
     return send_message_timeout<void>(this, messaging_verb::S3_BUCKET_CACHE_INVALIDATE, std::move(id), rpc_timeout, std::move(bucket), drain_timeout_ms);
+}
+
+// Wrapper for S3_USER_CACHE_INVALIDATE
+void messaging_service::register_s3_user_cache_invalidate(std::function<future<> (const rpc::client_info& cinfo, sstring user_id, uint64_t drain_timeout_ms)>&& func) {
+    register_handler(this, messaging_verb::S3_USER_CACHE_INVALIDATE, std::move(func));
+}
+future<> messaging_service::unregister_s3_user_cache_invalidate() {
+    return unregister_handler(messaging_verb::S3_USER_CACHE_INVALIDATE);
+}
+future<> messaging_service::send_s3_user_cache_invalidate(msg_addr id, sstring user_id,
+                                                          uint64_t drain_timeout_ms, /* 0 = invalidate only; >0 = remote user drain timeout */
+                                                          clock_type::duration rpc_timeout /* RPC transport/reply timeout */) {
+    return send_message_timeout<void>(this, messaging_verb::S3_USER_CACHE_INVALIDATE, std::move(id), rpc_timeout, std::move(user_id), drain_timeout_ms);
 }
 
 } // namespace net

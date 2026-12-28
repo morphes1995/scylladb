@@ -67,11 +67,13 @@ public:
             service::storage_proxy& proxy,
             op_tracker& op_tracker,
             bucket_cache& cache,
+            user_cache& user_cache,
             std::optional<seastar::smp_service_group> ssg = std::nullopt)
-        : base_handler(proxy, op_tracker, cache, ssg) {}
+        : base_handler(proxy, op_tracker, cache, user_cache, ssg) {}
 
 protected:
     bool needs_bucket_check(const s3_req_state& req_state) const noexcept override;
+    bool needs_bucket_tracking(const s3_req_state& req_state) const noexcept override;
     future<s3_op_handle_result> do_handle(s3_req_state& req_state) override;
 
 private:

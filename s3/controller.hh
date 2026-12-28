@@ -36,6 +36,7 @@ using namespace seastar;
 class bucket_cache;
 class op_tracker;
 class server;
+class user_cache;
 
 class controller : public protocol_server {
     sharded<service::storage_proxy>& _proxy;
@@ -47,6 +48,7 @@ class controller : public protocol_server {
     std::vector<socket_address> _listen_addresses;
     sharded<op_tracker> _op_tracker;
     sharded<bucket_cache> _bucket_cache;
+    sharded<user_cache> _user_cache;
     sharded<server> _server;
     std::optional<smp_service_group> _ssg;
     bool _ms_handlers_registered = false;

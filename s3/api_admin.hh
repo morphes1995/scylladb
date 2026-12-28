@@ -22,6 +22,8 @@ class storage_proxy;
 
 namespace s3 {
 
+class user_cache;
+
 enum class admin_error_code {
     bad_request,
     not_found,
@@ -42,6 +44,7 @@ public:
 class api_admin {
     service::storage_proxy& _proxy;
     op_tracker& _op_tracker;
+    user_cache& _user_cache;
     std::optional<seastar::smp_service_group> _ssg;
 
     op_guard enter_op(op_kind kind);
@@ -50,9 +53,11 @@ public:
     api_admin(
             service::storage_proxy& proxy,
             op_tracker& op_tracker,
+            user_cache& user_cache,
             std::optional<seastar::smp_service_group> ssg = std::nullopt)
         : _proxy(proxy)
         , _op_tracker(op_tracker)
+        , _user_cache(user_cache)
         , _ssg(ssg) {}
 
     // s3 admin api routed by scylla rest api server which differ from common s3 api

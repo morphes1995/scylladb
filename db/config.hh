@@ -427,6 +427,9 @@ public:
     named_value<uint32_t> s3_bucket_cache_expiry_in_ms;
     named_value<uint32_t> s3_bucket_cache_refresh_in_ms;
     named_value<uint32_t> s3_bucket_cache_max_entries;
+    named_value<uint32_t> s3_user_cache_expiry_in_ms;
+    named_value<uint32_t> s3_user_cache_refresh_in_ms;
+    named_value<uint32_t> s3_user_cache_max_entries;
 
     named_value<uint32_t> blob_size_mb;
     // sync write blob options

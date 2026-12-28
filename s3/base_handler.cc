@@ -38,22 +38,40 @@ base_handler::operator()(s3_req_state&& req_state) {
 
 future<std::optional<s3_op_handle_result>>
 base_handler::pre_handle(s3_req_state& req_state) {
+    if (_op_tracker.is_shutting_down()) {
+        auto err = make_error_result(
+            http::reply::status_type::service_unavailable,
+            "ServiceUnavailable",
+            "S3 server is shutting down, rejecting new requests.");
+        err.header["Connection"] = "close";
+        co_return err;
+    }
+
+    // Parse SigV4 headers synchronously before entering op_tracker so write ops
+    // can acquire both per-bucket and per-user tracking slots in a single try_enter() call.
+    sigv4_auth_request sigv4_req;
+    if (auto parse_err = parse_sigv4_request(*req_state.req, sigv4_req)) {
+        co_return make_error_result(parse_err->status, parse_err->code, parse_err->message);
+    }
+
     // Enter op_tracker
     const auto kind = is_write_op(req_state.op) ? op_kind::write : op_kind::read;
-    const bool bucket_write = (kind == op_kind::write) && needs_bucket_write_tracking(req_state);
-    const auto enter_status = bucket_write
-            ? _op_tracker.try_enter_bucket_write(req_state.bucket, req_state.op_guard)
-            : _op_tracker.try_enter(kind, req_state.op_guard);
+    static const sstring empty_name; // empty bucket name means do not track this op in bucket level
+    const sstring& tracked_bucket = needs_bucket_tracking(req_state) ? req_state.bucket : empty_name;
+    const auto enter_status = _op_tracker.try_enter(
+            kind, tracked_bucket, sigv4_req.access_key_id, req_state.op_guard);
 
     switch (enter_status) {
         case op_enter_status::ok:
-            base_logger.debug("entered op tracker kind={} op={} bucket={} object={} params={} reads={} writes={} bucket_writes={}",
+            base_logger.debug("entered op tracker kind={} op={} bucket={} object={} user={} params={} reads={} writes={} bucket_ops={} user_ops={}",
                     kind == op_kind::write ? "write" : "read",
                     req_state.method, req_state.bucket, req_state.object,
+                    sigv4_req.access_key_id,
                     req_state.req->query_parameters,
                     _op_tracker.in_flight_read_count(),
                     _op_tracker.in_flight_write_count(),
-                    bucket_write ? _op_tracker.bucket_in_flight_write_count(req_state.bucket) : 0);
+                    tracked_bucket.empty() ? 0 : _op_tracker.bucket_in_flight_count(tracked_bucket),
+                    _op_tracker.user_in_flight_count(sigv4_req.access_key_id));
             break;
         case op_enter_status::server_shutting_down: {
             auto err = make_error_result(
@@ -67,10 +85,15 @@ base_handler::pre_handle(s3_req_state& req_state) {
             co_return make_error_result(
                 http::reply::status_type::forbidden,
                 "Operation not allowed",
-                ::format("Write operation on deleting bucket {} is not allowed", req_state.bucket));
+                ::format("Operation on deleting bucket {} is not allowed", req_state.bucket));
+        case op_enter_status::user_draining:
+            co_return make_error_result(
+                http::reply::status_type::forbidden,
+                "AccessDenied",
+                ::format("Operation for deleting user {} is not allowed", sigv4_req.access_key_id));
     }
 
-    if (auto auth_err = co_await authenticate(req_state)) {
+    if (auto auth_err = co_await authenticate(req_state, sigv4_req)) {
         co_return auth_err;
     }
 
@@ -114,19 +137,13 @@ base_handler::post_handle(s3_req_state& req_state, s3_op_handle_result& res) {
 }
 
 future<std::optional<s3_op_handle_result>>
-base_handler::authenticate(s3_req_state& req_state) {
-    sigv4_auth_request sigv4_req;
-    if (auto parse_err = parse_sigv4_request(*req_state.req, sigv4_req)) {
-        co_return make_error_result(parse_err->status, parse_err->code, parse_err->message);
-    }
-
-    // Load user directly from s3.user_metadata (user cache will be added later).
-    std::optional<internal::user_info> user = co_await internal::get_user(_proxy, sigv4_req.access_key_id);
+base_handler::authenticate(s3_req_state& req_state, sigv4_auth_request& sigv4_req) {
+    internal::user_info_ptr user = co_await _user_cache.get(sigv4_req.access_key_id);
     if (!user) {
         co_return make_error_result(
             reply::status_type::forbidden,
             "InvalidAccessKeyId",
-            "The AWS Access Key Id you provided does not exist in our records.");
+            "The AWS Access Key Id you provided does not exist");
     }
 
     if (auto verify_err = verify_sigv4_signature(*req_state.req, sigv4_req, user->secret_key)) {
@@ -134,7 +151,7 @@ base_handler::authenticate(s3_req_state& req_state) {
     }
 
     req_state.auth.user_id = user->user_id;
-    req_state.auth.user = make_lw_shared<const internal::user_info>(std::move(*user));
+    req_state.auth.user = std::move(user);
     req_state.auth.payload_sha256 = std::move(sigv4_req.payload_sha256);
     req_state.auth.authenticated = true;
 

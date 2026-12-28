@@ -13,9 +13,12 @@
 #include "log.hh"
 #include "s3/bucket_cache.hh"
 #include "s3/internal/bucket.hh"
+#include "s3/user_cache.hh"
 #include "utils/managed_bytes.hh"
 
 namespace s3 {
+
+struct sigv4_auth_request;
 
 class base_handler {
 public:
@@ -23,10 +26,12 @@ public:
             service::storage_proxy& proxy,
             op_tracker& op_tracker,
             bucket_cache& cache,
+            user_cache& user_cache,
             std::optional<seastar::smp_service_group> ssg = std::nullopt)
         : _proxy(proxy)
         , _op_tracker(op_tracker)
         , _bucket_cache(cache)
+        , _user_cache(user_cache)
         , _ssg(ssg) {}
     virtual ~base_handler() = default;
 
@@ -37,6 +42,7 @@ protected:
     service::storage_proxy& _proxy;
     op_tracker& _op_tracker;
     bucket_cache& _bucket_cache;
+    user_cache& _user_cache;
     std::optional<seastar::smp_service_group> _ssg;
 
     // Pre-execution callback: operation tracking, auth, bucket existence, and ACL/policy checks.
@@ -48,10 +54,13 @@ protected:
 
     // Controls whether base_handler::pre_handle() loads req_state.bucket_info and checks bucket ACLs.
     virtual bool needs_bucket_check(const s3_req_state& req_state) const noexcept { return true; }
-    // Controls whether write ops in this handler also enter per-bucket write tracking for DeleteBucket draining.
-    virtual bool needs_bucket_write_tracking(const s3_req_state& req_state) const noexcept { return false; }
+    // Controls whether this request participates in per-bucket op_tracker tracking/draining
+    // (when req_state.bucket is non-empty). DeleteBucket opts out to avoid deadlocking on itself.
+    virtual bool needs_bucket_tracking(const s3_req_state& req_state) const noexcept { return true; }
 
-    future<std::optional<s3_op_handle_result>> authenticate(s3_req_state& req_state);
+    future<std::optional<s3_op_handle_result>> authenticate(
+        s3_req_state& req_state,
+        sigv4_auth_request& sigv4_req);
     future<std::optional<s3_op_handle_result>> check_bucket_permission(const s3_req_state& req_state);
     // Verifies the bucket exists, rejecting non-read ops when its status is not active.
     // Returns std::nullopt on success or an error response otherwise, populating `info_out` if non-null.

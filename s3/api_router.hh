@@ -6,11 +6,11 @@
 #include <seastar/http/httpd.hh>
 #include <string_view>
 #include "log.hh"
-#include "s3/bucket_cache.hh"
+#include "s3/cache/bucket_cache.hh"
 #include "s3/internal/bucket.hh"
 #include "s3/internal/user.hh"
 #include "s3/op_tracker.hh"
-#include "s3/user_cache.hh"
+#include "s3/cache/user_cache.hh"
 #include "s3_op_handle_result.hh"
 #include "seastar/core/sstring.hh"
 #include "service/qos/service_level_controller.hh"

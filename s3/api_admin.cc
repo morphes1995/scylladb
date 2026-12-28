@@ -13,7 +13,7 @@
 
 #include "log.hh"
 #include "s3/internal/bucket.hh"
-#include "s3/user_cache.hh"
+#include "s3/cache/user_cache.hh"
 #include "s3/util/crypto.hh"
 #include "s3/util/string.hh"
 

@@ -6,8 +6,9 @@ target_sources(s3
     api_admin.cc
     api_router.cc
     base_handler.cc
-    bucket_cache.cc
     bucket_handler.cc
+    cache/bucket_cache.cc
+    cache/user_cache.cc
     controller.cc
     internal/bucket.cc
     internal/common.cc
@@ -20,7 +21,6 @@ target_sources(s3
     server.cc
     service_handler.cc
     sigv4.cc
-    user_cache.cc
     util/crypto.cc
     util/http.cc
     util/string.cc

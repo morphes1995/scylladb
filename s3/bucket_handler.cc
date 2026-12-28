@@ -1,6 +1,6 @@
 #include "bucket_handler.hh"
 #include "data_dictionary/data_dictionary.hh"
-#include "s3/internal/bucket.hh"
+#include "s3/stor/bucket.hh"
 #include "s3/util/crypto.hh"
 #include "s3/util/http.hh"
 #include "s3/util/string.hh"
@@ -27,7 +27,7 @@ namespace s3 {
 
 static logging::logger blogger("s3_bucket_handler");
 
-static sstring encode_continuation_token(const internal::list_entry& last_entry) {
+static sstring encode_continuation_token(const stor::list_entry& last_entry) {
     sstring raw(sstring::initialized_later(), 1 + last_entry.key.size());
     raw[0] = last_entry.is_common_prefix ? 'P' : 'O';
     std::copy(last_entry.key.begin(), last_entry.key.end(), raw.begin() + 1);
@@ -181,10 +181,10 @@ bucket_handler::handle_create_bucket(const s3_req_state& req_state) {
             "The XML you provided was not well-formed or did not validate against our published schema.");
     }
 
-    internal::create_bucket_result create_res;
+    stor::create_bucket_result create_res;
     try {
-        create_res = co_await internal::create_bucket(
-            _proxy, bucket, req_state.auth.user_id, region, internal::default_bucket_shards, _ssg);
+        create_res = co_await stor::create_bucket(
+            _proxy, bucket, req_state.auth.user_id, region, stor::default_bucket_shards, _ssg);
     }catch (...) {
         co_return make_error_result(
             reply::status_type::internal_server_error,
@@ -193,7 +193,7 @@ bucket_handler::handle_create_bucket(const s3_req_state& req_state) {
     }
 
     switch (create_res.status) {
-        case internal::create_bucket_status::created: {
+        case stor::create_bucket_status::created: {
             // invalidate the bucket cache entry cross all cluster nodes
             co_await _bucket_cache.invalidate_cluster(bucket);
             s3_op_handle_result res;
@@ -201,12 +201,12 @@ bucket_handler::handle_create_bucket(const s3_req_state& req_state) {
             res.header["Location"] = "/" + bucket;
             co_return res;
         }
-        case internal::create_bucket_status::already_owned_by_you:
+        case stor::create_bucket_status::already_owned_by_you:
             co_return make_error_result(
                 reply::status_type::conflict,
                 "BucketAlreadyOwnedByYou",
                 "Your previous request to create the named bucket succeeded and you already own it.");
-        case internal::create_bucket_status::already_exists:
+        case stor::create_bucket_status::already_exists:
             co_return make_error_result(
                 reply::status_type::conflict,
                 "BucketAlreadyExists",
@@ -224,12 +224,12 @@ future<s3_op_handle_result>
 bucket_handler::handle_delete_bucket(const s3_req_state& req_state) {
     const sstring& bucket = req_state.bucket;
     const sstring& owner = req_state.auth.user_id;
-    const internal::bucket_info& bucket_info = *req_state.bucket_info;
+    const stor::bucket_info& bucket_info = *req_state.bucket_info;
     blogger.debug("handle delete bucket[{}] id={} caller={}", bucket, bucket_info.id, owner);
 
     // Phase 0: Fast-fail emptiness precheck before flipping status to `deleting`,
     // avoiding Paxos LWT, write draining, and write disruption on non-empty buckets.
-    if (!co_await internal::is_bucket_empty(_proxy, bucket_info.id, bucket_info.shard_count)) {
+    if (!co_await stor::is_bucket_empty(_proxy, bucket_info.id, bucket_info.shard_count)) {
         co_return make_error_result(
             reply::status_type::conflict,
             "BucketNotEmpty",
@@ -237,16 +237,16 @@ bucket_handler::handle_delete_bucket(const s3_req_state& req_state) {
     }
 
     // Phase 1: Atomically mark bucket status active -> deleting via LWT.
-    auto mark_res = co_await internal::mark_bucket_deleting(_proxy, bucket, owner, _ssg);
+    auto mark_res = co_await stor::mark_bucket_deleting(_proxy, bucket, owner, _ssg);
     switch (mark_res.status) {
-        case internal::mark_bucket_deleting_status::ok:
+        case stor::mark_bucket_deleting_status::ok:
             break;
-        case internal::mark_bucket_deleting_status::not_found:
+        case stor::mark_bucket_deleting_status::not_found:
             co_return make_error_result(
                 reply::status_type::not_found,
                 "NoSuchBucket",
                 ::format("The specified bucket {} does not exist", bucket));
-        case internal::mark_bucket_deleting_status::access_denied:
+        case stor::mark_bucket_deleting_status::access_denied:
             co_return make_error_result(
                 reply::status_type::forbidden,
                 "AccessDenied", "Access Denied.");
@@ -260,14 +260,14 @@ bucket_handler::handle_delete_bucket(const s3_req_state& req_state) {
         // invalidate the bucket cache entry cross all cluster nodes, because the effective bucket status is deleting now
         // then drain all bucket write ops cross all cluster nodes
         co_await _bucket_cache.invalidate_cluster(bucket, bucket_cache::default_drain_timeout);
-        empty = co_await internal::is_bucket_empty(_proxy, old_bucket_info.id, old_bucket_info.shard_count);
+        empty = co_await stor::is_bucket_empty(_proxy, old_bucket_info.id, old_bucket_info.shard_count);
     } catch (...) {
         blogger.error("error while draining and checking bucket[{}] id={} emptiness: {}",
                 bucket, old_bucket_info.id, std::current_exception());
     }
 
     // Phase 4: Delete bucket (only if drain + check succeeded and empty), or restore to active.
-    bool applied = co_await internal::finalize_delete_bucket(
+    bool applied = co_await stor::finalize_delete_bucket(
             _proxy, bucket, old_bucket_info.id, /*is_delete=*/empty, _ssg);
     // re-invalidate the bucket cache entry cross all cluster nodes,
     // because the bucket is ether deleted or status changed
@@ -341,7 +341,7 @@ bucket_handler::handle_list_objects(const s3_req_state& req_state, bool is_v2) {
         co_return res;
     }
 
-    internal::list_objects_query db_query{
+    stor::list_objects_query db_query{
         .bucket = bucket,
         .bucket_id = req_state.bucket_info->id,
         .shard_count = shard_count,
@@ -353,9 +353,9 @@ bucket_handler::handle_list_objects(const s3_req_state& req_state, bool is_v2) {
         .max_keys = params.max_keys,
     };
 
-    internal::list_objects_result list_res;
+    stor::list_objects_result list_res;
     try {
-        list_res = co_await internal::list_objects(_proxy, db_query);
+        list_res = co_await stor::list_objects(_proxy, db_query);
     } catch (const data_dictionary::no_such_column_family&) {
         co_return make_error_result(
             reply::status_type::internal_server_error,
@@ -520,7 +520,7 @@ bucket_handler::build_list_objects_xml(
         const sstring& owner_id,
         const sstring& owner_display_name,
         const list_objects_params& params,
-        const std::vector<internal::list_entry>& entries,
+        const std::vector<stor::list_entry>& entries,
         bool is_truncated) {
 
     const bool url_encode = (params.encoding_type == "url");

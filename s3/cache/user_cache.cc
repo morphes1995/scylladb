@@ -44,11 +44,11 @@ std::array<utils::observer<uint32_t>, 3> user_cache_traits::observe_config(
 future<user_cache_traits::value_ptr> user_cache_traits::load(
         service::storage_proxy& proxy,
         const sstring& user_id) {
-    auto info = co_await internal::get_user(proxy, user_id);
+    auto info = co_await stor::get_user(proxy, user_id);
     if (!info) {
         co_return nullptr;
     }
-    co_return make_lw_shared<const internal::user_info>(std::move(*info));
+    co_return make_lw_shared<const stor::user_info>(std::move(*info));
 }
 
 future<> user_cache_traits::drain(

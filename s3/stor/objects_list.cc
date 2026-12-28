@@ -1,5 +1,5 @@
-#include "s3/internal/objects_list.hh"
-#include "s3/internal/common.hh"
+#include "s3/stor/objects_list.hh"
+#include "s3/stor/common.hh"
 
 #include <algorithm>
 #include <memory>
@@ -23,7 +23,7 @@
 #include "service/storage_proxy.hh"
 #include "types/types.hh"
 
-namespace s3::internal {
+namespace s3::stor {
 
 using namespace seastar;
 
@@ -526,4 +526,4 @@ future<bool> is_bucket_empty(
     co_return !any_object;
 }
 
-} // namespace s3::internal
+} // namespace s3::stor

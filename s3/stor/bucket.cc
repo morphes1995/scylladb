@@ -1,5 +1,5 @@
-#include "s3/internal/bucket.hh"
-#include "s3/internal/common.hh"
+#include "s3/stor/bucket.hh"
+#include "s3/stor/common.hh"
 #include "s3/util/time.hh"
 
 #include <algorithm>
@@ -37,7 +37,7 @@
 #include "types/types.hh"
 #include "utils/assert.hh"
 
-namespace s3::internal {
+namespace s3::stor {
 
 using namespace seastar;
 
@@ -571,4 +571,4 @@ future<bool> finalize_delete_bucket(
         });
 }
 
-} // namespace s3::internal
+} // namespace s3::stor

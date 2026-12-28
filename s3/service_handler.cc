@@ -6,7 +6,7 @@
 #include <seastar/core/coroutine.hh>
 
 #include "data_dictionary/data_dictionary.hh"
-#include "s3/internal/bucket.hh"
+#include "s3/stor/bucket.hh"
 #include "s3/util/http.hh"
 #include "s3/util/string.hh"
 #include "s3/util/time.hh"
@@ -29,9 +29,9 @@ future<s3_op_handle_result>
 service_handler::handle_list_buckets(const s3_req_state& req_state) {
     slogger.debug("handle list buckets request caller={}", req_state.auth.user_id);
 
-    std::vector<internal::bucket_info> all_buckets;
+    std::vector<stor::bucket_info> all_buckets;
     try {
-        all_buckets = co_await internal::list_buckets(_proxy);
+        all_buckets = co_await stor::list_buckets(_proxy);
     } catch (...) {
         co_return make_error_result(
             reply::status_type::internal_server_error,
@@ -39,7 +39,7 @@ service_handler::handle_list_buckets(const s3_req_state& req_state) {
             ::format("Failed to list buckets, err:", std::current_exception()));
     }
 
-    std::vector<internal::bucket_info> owned_buckets;
+    std::vector<stor::bucket_info> owned_buckets;
     owned_buckets.reserve(all_buckets.size());
     for (auto& b : all_buckets) {
         if (b.owner == req_state.auth.user_id) {
@@ -64,7 +64,7 @@ sstring
 service_handler::build_list_buckets_xml(
         const sstring& owner_id,
         const sstring& owner_display_name,
-        const std::vector<internal::bucket_info>& buckets) {
+        const std::vector<stor::bucket_info>& buckets) {
     fmt::memory_buffer xml;
     xml.reserve(256 + buckets.size() * 128);
     auto out = fmt::appender(xml);

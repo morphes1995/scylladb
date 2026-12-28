@@ -12,13 +12,13 @@
 #include <seastar/core/lowres_clock.hh>
 #include <seastar/core/sstring.hh>
 
-#include "s3/internal/user.hh"
+#include "s3/stor/user.hh"
 #include "s3/cache/metadata_cache.hh"
 
 namespace s3 {
 
 struct user_cache_traits {
-    using value_ptr = internal::user_info_ptr;
+    using value_ptr = stor::user_info_ptr;
     static constexpr const char* name = "user";
 
     static logging::logger& logger();

@@ -15,7 +15,7 @@
 #include "api/s3_admin.hh"
 #include "s3/api_admin.hh"
 #include "s3/controller.hh"
-#include "s3/internal/user.hh"
+#include "s3/stor/user.hh"
 #include "s3/server.hh"
 #include "s3/util/string.hh"
 #include "s3/util/time.hh"
@@ -60,8 +60,8 @@ future<sstring> read_request_body(http::request& req) {
     co_return sstring{};
 }
 
-s3::internal::create_user_params parse_create_user_body(sstring uid, std::string_view body) {
-    s3::internal::create_user_params params;
+s3::stor::create_user_params parse_create_user_body(sstring uid, std::string_view body) {
+    s3::stor::create_user_params params;
     params.user_id = std::move(uid);
 
     constexpr size_t max_body_size = 1024 * 1024;
@@ -106,7 +106,7 @@ s3::internal::create_user_params parse_create_user_body(sstring uid, std::string
             if (!val.IsString()) {
                 throw httpd::bad_param_exception("'role' must be a string ('regular' or 'admin').");
             }
-            auto role = s3::internal::parse_user_role(rjson::to_string_view(val));
+            auto role = s3::stor::parse_user_role(rjson::to_string_view(val));
             if (!role) {
                 throw httpd::bad_param_exception(
                         fmt::format("Invalid role '{}': expected 'regular' or 'admin'.", rjson::to_string_view(val)));
@@ -129,7 +129,7 @@ s3::internal::create_user_params parse_create_user_body(sstring uid, std::string
     return params;
 }
 
-rjson::value user_info_to_rjson(const s3::internal::user_info& info, bool include_secret) {
+rjson::value user_info_to_rjson(const s3::stor::user_info& info, bool include_secret) {
     rjson::value obj = rjson::empty_object();
     rjson::add(obj, "user_id", rjson::from_string(info.user_id));
     rjson::add(obj, "user_uuid", rjson::from_string(fmt::to_string(info.id)));
@@ -138,8 +138,8 @@ rjson::value user_info_to_rjson(const s3::internal::user_info& info, bool includ
         rjson::add(obj, "secret_key", rjson::from_string(info.secret_key));
     }
     rjson::add(obj, "email", rjson::from_string(info.email));
-    rjson::add(obj, "role", rjson::from_string(s3::internal::user_role_to_string(info.role)));
-    rjson::add(obj, "status", rjson::from_string(s3::internal::user_status_to_string(info.status)));
+    rjson::add(obj, "role", rjson::from_string(s3::stor::user_role_to_string(info.role)));
+    rjson::add(obj, "status", rjson::from_string(s3::stor::user_status_to_string(info.status)));
     rjson::add(obj, "max_buckets", info.max_buckets);
     rjson::add(obj, "creation_time", rjson::from_string(s3::format_time_iso8601(info.creation_time)));
     rjson::add(obj, "update_time", rjson::from_string(s3::format_time_iso8601(info.update_time)));
@@ -167,7 +167,7 @@ void set_s3_admin(http_context& ctx, routes& r, s3::controller& ctl) {
         sstring body = co_await read_request_body(*req);
         auto params = parse_create_user_body(std::move(uid), body);
 
-        s3::internal::create_user_result res;
+        s3::stor::create_user_result res;
         try {
             res = co_await get_running_server(ctl).admin().create_user(std::move(params));
         } catch (const s3::admin_error& e) {
@@ -183,7 +183,7 @@ void set_s3_admin(http_context& ctx, routes& r, s3::controller& ctl) {
             throw httpd::bad_param_exception("Missing or invalid path parameter 'uid'.");
         }
 
-        std::optional<s3::internal::user_info> info;
+        std::optional<s3::stor::user_info> info;
         try {
             info = co_await get_running_server(ctl).admin().get_user(std::move(uid));
         } catch (const s3::admin_error& e) {

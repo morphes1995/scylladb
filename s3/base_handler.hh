@@ -12,7 +12,7 @@
 #include "cql3/selection/selection.hh"
 #include "log.hh"
 #include "s3/cache/bucket_cache.hh"
-#include "s3/internal/bucket.hh"
+#include "s3/stor/bucket.hh"
 #include "s3/cache/user_cache.hh"
 #include "utils/managed_bytes.hh"
 
@@ -66,7 +66,7 @@ protected:
     // Returns std::nullopt on success or an error response otherwise, populating `info_out` if non-null.
     future<std::optional<s3_op_handle_result>> get_bucket_info(
         const sstring& bucket,
-        internal::bucket_info_ptr* info_out = nullptr);
+        stor::bucket_info_ptr* info_out = nullptr);
 
     template <typename Fn>
     void for_each_present_cell(

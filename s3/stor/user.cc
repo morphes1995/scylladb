@@ -2,8 +2,8 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
-#include "s3/internal/user.hh"
-#include "s3/internal/common.hh"
+#include "s3/stor/user.hh"
+#include "s3/stor/common.hh"
 #include "s3/util/time.hh"
 
 #include <algorithm>
@@ -36,7 +36,7 @@
 #include "types/types.hh"
 #include "utils/assert.hh"
 
-namespace s3::internal {
+namespace s3::stor {
 
 using namespace seastar;
 
@@ -553,4 +553,4 @@ future<bool> finalize_delete_user(
         });
 }
 
-} // namespace s3::internal
+} // namespace s3::stor

@@ -10,12 +10,12 @@ target_sources(s3
     cache/bucket_cache.cc
     cache/user_cache.cc
     controller.cc
-    internal/bucket.cc
-    internal/common.cc
-    internal/object.cc
-    internal/objects_list.cc
-    internal/schema.cc
-    internal/user.cc
+    stor/bucket.cc
+    stor/common.cc
+    stor/object.cc
+    stor/objects_list.cc
+    stor/schema.cc
+    stor/user.cc
     object_handler.cc
     op_tracker.cc
     server.cc

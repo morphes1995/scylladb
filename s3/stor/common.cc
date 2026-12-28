@@ -1,4 +1,4 @@
-#include "s3/internal/common.hh"
+#include "s3/stor/common.hh"
 
 #include <chrono>
 #include <vector>
@@ -13,14 +13,14 @@
 #include "dht/i_partitioner.hh"
 #include "query-request.hh"
 #include "replica/database.hh"
-#include "s3/internal/schema.hh"
+#include "s3/stor/schema.hh"
 #include "schema/schema.hh"
 #include "service/client_state.hh"
 #include "service/paxos/cas_request.hh"
 #include "service/storage_proxy.hh"
 #include "types/types.hh"
 
-namespace s3::internal {
+namespace s3::stor {
 
 using namespace seastar;
 
@@ -139,4 +139,4 @@ unsigned get_cas_shard(const schema_ptr& schema, const partition_key& pk) {
     return service::storage_proxy::cas_shard(*schema, dk.token());
 }
 
-} // namespace s3::internal
+} // namespace s3::stor

@@ -19,7 +19,7 @@ namespace service {
 class storage_proxy;
 }
 
-namespace s3::internal {
+namespace s3::stor {
 
 // Callback invoked with the matching row and column selection.
 using row_result_handler = seastar::noncopyable_function<void(
@@ -50,4 +50,4 @@ seastar::future<> mutate_object(
     int64_t version,
     row_mutation_handler populate_row);
 
-} // namespace s3::internal
+} // namespace s3::stor

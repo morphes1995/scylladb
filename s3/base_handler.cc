@@ -6,7 +6,7 @@
 #include <seastar/core/coroutine.hh>
 
 #include "data_dictionary/data_dictionary.hh"
-#include "s3/internal/user.hh"
+#include "s3/stor/user.hh"
 #include "s3/sigv4.hh"
 #include "types/types.hh"
 #include "s3/util/http.hh"
@@ -97,19 +97,19 @@ base_handler::pre_handle(s3_req_state& req_state) {
         co_return auth_err;
     }
 
-    if (req_state.auth.user->status == internal::user_status::suspended) {
+    if (req_state.auth.user->status == stor::user_status::suspended) {
         co_return make_error_result(
             reply::status_type::forbidden,
             "AccessDenied",
             format("Access Denied, user status: {}",
-                   internal::user_status_to_string(req_state.auth.user->status)));
+                   stor::user_status_to_string(req_state.auth.user->status)));
     }
-    if (is_write_op(req_state.op) && req_state.auth.user->status == internal::user_status::deleting) {
+    if (is_write_op(req_state.op) && req_state.auth.user->status == stor::user_status::deleting) {
         co_return make_error_result(
             reply::status_type::forbidden,
             "AccessDenied",
             format("Write op Access Denied, user status: {}",
-                   internal::user_status_to_string(req_state.auth.user->status)));
+                   stor::user_status_to_string(req_state.auth.user->status)));
     }
 
     if (needs_bucket_check(req_state)) {
@@ -138,7 +138,7 @@ base_handler::post_handle(s3_req_state& req_state, s3_op_handle_result& res) {
 
 future<std::optional<s3_op_handle_result>>
 base_handler::authenticate(s3_req_state& req_state, sigv4_auth_request& sigv4_req) {
-    internal::user_info_ptr user = co_await _user_cache.get(sigv4_req.access_key_id);
+    stor::user_info_ptr user = co_await _user_cache.get(sigv4_req.access_key_id);
     if (!user) {
         co_return make_error_result(
             reply::status_type::forbidden,
@@ -175,7 +175,7 @@ base_handler::check_bucket_permission(const s3_req_state& req_state) {
     }
 
     if (is_write_op(req_state.op)
-        && req_state.bucket_info->status != internal::bucket_status::active) {
+        && req_state.bucket_info->status != stor::bucket_status::active) {
         co_return make_error_result(
             http::reply::status_type::forbidden,
             "Operation not allowed",
@@ -186,8 +186,8 @@ base_handler::check_bucket_permission(const s3_req_state& req_state) {
 }
 
 future<std::optional<s3_op_handle_result>>
-base_handler::get_bucket_info(const sstring& bucket, internal::bucket_info_ptr* info_out) {
-    internal::bucket_info_ptr bucket_ptr;
+base_handler::get_bucket_info(const sstring& bucket, stor::bucket_info_ptr* info_out) {
+    stor::bucket_info_ptr bucket_ptr;
     try {
         bucket_ptr = co_await _bucket_cache.get(bucket);
     } catch (...) {

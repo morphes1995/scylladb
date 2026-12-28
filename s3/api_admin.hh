@@ -13,7 +13,7 @@
 #include <seastar/core/smp.hh>
 #include <seastar/core/sstring.hh>
 
-#include "s3/internal/user.hh"
+#include "s3/stor/user.hh"
 #include "s3/op_tracker.hh"
 
 namespace service {
@@ -61,8 +61,8 @@ public:
         , _ssg(ssg) {}
 
     // s3 admin api routed by scylla rest api server which differ from common s3 api
-    seastar::future<internal::create_user_result> create_user(internal::create_user_params params);
-    seastar::future<std::optional<internal::user_info>> get_user(seastar::sstring user_id);
+    seastar::future<stor::create_user_result> create_user(stor::create_user_params params);
+    seastar::future<std::optional<stor::user_info>> get_user(seastar::sstring user_id);
     seastar::future<std::vector<seastar::sstring>> list_users();
     seastar::future<> delete_user(seastar::sstring user_id);
 };

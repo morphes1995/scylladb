@@ -12,7 +12,7 @@
 #include <seastar/core/coroutine.hh>
 
 #include "log.hh"
-#include "s3/internal/bucket.hh"
+#include "s3/stor/bucket.hh"
 #include "s3/cache/user_cache.hh"
 #include "s3/util/crypto.hh"
 #include "s3/util/string.hh"
@@ -32,7 +32,7 @@ op_guard api_admin::enter_op(op_kind kind) {
     return guard;
 }
 
-future<internal::create_user_result> api_admin::create_user(internal::create_user_params params) {
+future<stor::create_user_result> api_admin::create_user(stor::create_user_params params) {
     auto guard = enter_op(op_kind::write);
 
     if (!validate_user_id(params.user_id)) {
@@ -52,8 +52,8 @@ future<internal::create_user_result> api_admin::create_user(internal::create_use
         params.display_name = params.user_id;
     }
 
-    if (params.role != internal::user_role::regular
-        && params.role != internal::user_role::admin) {
+    if (params.role != stor::user_role::regular
+        && params.role != stor::user_role::admin) {
         throw admin_error(admin_error_code::bad_request, "Invalid role.");
     }
 
@@ -62,24 +62,24 @@ future<internal::create_user_result> api_admin::create_user(internal::create_use
                 fmt::format("Invalid max_buckets {}: must be >= -1 (-1 means unlimited).", params.max_buckets));
     }
 
-    auto res = co_await internal::create_user(_proxy, params, _ssg);
+    auto res = co_await stor::create_user(_proxy, params, _ssg);
     switch (res.status) {
-        case internal::create_user_status::created:
+        case stor::create_user_status::created:
             co_await _user_cache.invalidate_cluster(res.info.user_id);
             alogger.info("Created S3 user '{}' (id={}, role={})",
-                    res.info.user_id, res.info.id, internal::user_role_to_string(res.info.role));
+                    res.info.user_id, res.info.id, stor::user_role_to_string(res.info.role));
             co_return res;
-        case internal::create_user_status::already_exists:
+        case stor::create_user_status::already_exists:
             throw admin_error(admin_error_code::conflict,
                     fmt::format("S3 user '{}' already exists.", params.user_id));
-        case internal::create_user_status::unknown:
+        case stor::create_user_status::unknown:
             throw std::runtime_error(
                     fmt::format("Unexpected create_user status for S3 user '{}'.", params.user_id));
     }
     throw std::runtime_error("Unreachable create_user status.");
 }
 
-future<std::optional<internal::user_info>> api_admin::get_user(sstring user_id) {
+future<std::optional<stor::user_info>> api_admin::get_user(sstring user_id) {
     auto guard = enter_op(op_kind::read);
 
     if (!validate_user_id(user_id)) {
@@ -87,14 +87,14 @@ future<std::optional<internal::user_info>> api_admin::get_user(sstring user_id) 
                 fmt::format("Invalid user_id '{}'.", user_id));
     }
 
-    auto info = co_await internal::get_user(_proxy, user_id);
+    auto info = co_await stor::get_user(_proxy, user_id);
     co_return info;
 }
 
 future<std::vector<sstring>> api_admin::list_users() {
     auto guard = enter_op(op_kind::read);
 
-    auto user_ids = co_await internal::list_users(_proxy);
+    auto user_ids = co_await stor::list_users(_proxy);
     co_return user_ids;
 }
 
@@ -108,20 +108,20 @@ future<> api_admin::delete_user(sstring user_id) {
 
     // Phase 0: Fast-fail bucket ownership precheck before flipping status to `deleting`,
     // avoiding Paxos LWT disruption when the user still owns buckets.
-    if (co_await internal::has_buckets_for_owner(_proxy, user_id)) {
+    if (co_await stor::has_buckets_for_owner(_proxy, user_id)) {
         throw admin_error(admin_error_code::conflict,
                 fmt::format("S3 user '{}' owns one or more buckets and cannot be deleted.", user_id));
     }
 
     // Phase 1: Atomically mark user status active/suspended -> deleting via LWT.
-    auto mark_res = co_await internal::mark_user_deleting(_proxy, user_id, _ssg);
+    auto mark_res = co_await stor::mark_user_deleting(_proxy, user_id, _ssg);
     switch (mark_res.status) {
-        case internal::mark_user_deleting_status::ok:
+        case stor::mark_user_deleting_status::ok:
             break;
-        case internal::mark_user_deleting_status::not_found:
+        case stor::mark_user_deleting_status::not_found:
             throw admin_error(admin_error_code::not_found,
                     fmt::format("S3 user '{}' does not exist.", user_id));
-        case internal::mark_user_deleting_status::already_deleting:
+        case stor::mark_user_deleting_status::already_deleting:
             throw admin_error(admin_error_code::conflict,
                     fmt::format("S3 user '{}' is already being deleted.", user_id));
     }
@@ -133,7 +133,7 @@ future<> api_admin::delete_user(sstring user_id) {
     std::exception_ptr check_err;
     try {
         co_await _user_cache.invalidate_cluster(user_id, user_cache::default_drain_timeout);
-        has_buckets = co_await internal::has_buckets_for_owner(_proxy, user_id);
+        has_buckets = co_await stor::has_buckets_for_owner(_proxy, user_id);
     } catch (...) {
         check_err = std::current_exception();
         alogger.error("error while draining and checking buckets owned by user '{}' (id={}): {}",
@@ -145,7 +145,7 @@ future<> api_admin::delete_user(sstring user_id) {
     const bool is_delete = !check_err && !has_buckets;
     bool applied = false;
     try {
-        applied = co_await internal::finalize_delete_user(
+        applied = co_await stor::finalize_delete_user(
                 _proxy, user_id, old_user_info.id, is_delete, old_user_info.status, _ssg);
     } catch (...) {
         if (check_err) {

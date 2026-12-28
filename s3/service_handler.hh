@@ -6,7 +6,7 @@
 #include <seastar/core/smp.hh>
 
 #include "base_handler.hh"
-#include "s3/internal/bucket.hh"
+#include "s3/stor/bucket.hh"
 
 namespace s3 {
 
@@ -29,7 +29,7 @@ private:
     static sstring build_list_buckets_xml(
             const sstring& owner_id,
             const sstring& owner_display_name,
-            const std::vector<internal::bucket_info>& buckets);
+            const std::vector<stor::bucket_info>& buckets);
 };
 
 } // namespace s3

@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
-#include "s3/internal/schema.hh"
+#include "s3/stor/schema.hh"
 
 #include <map>
 #include <vector>
@@ -25,7 +25,7 @@
 
 using namespace seastar;
 
-namespace s3::internal {
+namespace s3::stor {
 
 static logging::logger ks_logger("s3_schema");
 
@@ -203,4 +203,4 @@ future<> maybe_create_keyspace(
     return create_keyspace_if_not_exists_impl(proxy, db, mm, config, default_replication_factor);
 }
 
-} // namespace s3::internal
+} // namespace s3::stor

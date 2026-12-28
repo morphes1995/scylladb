@@ -27,7 +27,7 @@ namespace service {
 class cas_request;
 }
 
-namespace s3::internal {
+namespace s3::stor {
 
 schema_ptr get_object_metadata_schema(const service::storage_proxy& proxy);
 schema_ptr get_bucket_metadata_schema(const service::storage_proxy& proxy);
@@ -76,4 +76,4 @@ auto invoke_on_cas_shard(
     return proxy.container().invoke_on(target_shard, std::forward<Fn>(fn));
 }
 
-} // namespace s3::internal
+} // namespace s3::stor

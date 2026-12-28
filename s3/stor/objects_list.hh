@@ -7,13 +7,13 @@
 #include <seastar/core/future.hh>
 #include <seastar/core/sstring.hh>
 
-#include "s3/internal/bucket.hh"
+#include "s3/stor/bucket.hh"
 
 namespace service {
 class storage_proxy;
 }
 
-namespace s3::internal {
+namespace s3::stor {
 
 struct list_entry {
     seastar::sstring key;
@@ -60,4 +60,4 @@ seastar::future<bool> is_bucket_empty(
         const utils::UUID& bucket_id,
         int32_t shard_count);
 
-} // namespace s3::internal
+} // namespace s3::stor

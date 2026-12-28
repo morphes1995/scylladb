@@ -1,7 +1,7 @@
 #include "object_handler.hh"
 #include "api_router.hh"
 #include "data_dictionary/data_dictionary.hh"
-#include "s3/internal/object.hh"
+#include "s3/stor/object.hh"
 #include "types/types.hh"
 #include "s3/util/crypto.hh"
 #include "s3/util/http.hh"
@@ -92,14 +92,14 @@ void object_handler::apply_live_cell(
 
 future<s3_op_handle_result>
 object_handler::query_object_cells(
-    const internal::bucket_info& bucket_info,
+    const stor::bucket_info& bucket_info,
     const sstring& object,
     const std::vector<sstring>& column_names,
     seastar::noncopyable_function<void(const std::string&, bytes_view, s3_op_handle_result&)> handle_cell) {
     s3_op_handle_result res;
     bool found = false;
     try {
-        found = co_await internal::query_object(
+        found = co_await stor::query_object(
             _proxy,
             bucket_info.id,
             object,
@@ -130,7 +130,7 @@ object_handler::query_object_cells(
 
 future<s3_op_handle_result>
 object_handler::handle_object_put(s3_req_state& req_state) {
-    const internal::bucket_info& bucket_info = *req_state.bucket_info;
+    const stor::bucket_info& bucket_info = *req_state.bucket_info;
     const sstring& bucket = req_state.bucket;
     const sstring& object = req_state.object;
     request& req = *req_state.req;
@@ -149,7 +149,7 @@ object_handler::handle_object_put(s3_req_state& req_state) {
             object, bucket, bucket_info.id, payload.md5sum, payload_view.size_bytes());
 
     try {
-        co_await internal::mutate_object(
+        co_await stor::mutate_object(
             _proxy,
             bucket_info.id,
             object,

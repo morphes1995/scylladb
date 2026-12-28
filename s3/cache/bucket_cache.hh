@@ -8,13 +8,13 @@
 #include <seastar/core/lowres_clock.hh>
 #include <seastar/core/sstring.hh>
 
-#include "s3/internal/bucket.hh"
+#include "s3/stor/bucket.hh"
 #include "s3/cache/metadata_cache.hh"
 
 namespace s3 {
 
 struct bucket_cache_traits {
-    using value_ptr = internal::bucket_info_ptr;
+    using value_ptr = stor::bucket_info_ptr;
     static constexpr const char* name = "bucket";
 
     static logging::logger& logger();

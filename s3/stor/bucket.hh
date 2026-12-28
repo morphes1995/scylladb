@@ -15,7 +15,7 @@ namespace service {
 class storage_proxy;
 }
 
-namespace s3::internal {
+namespace s3::stor {
 
 enum class bucket_status : int16_t {
     active = 0,
@@ -102,4 +102,4 @@ seastar::future<bool> finalize_delete_bucket(
     bool is_delete,
     std::optional<seastar::smp_service_group> ssg = std::nullopt);
 
-} // namespace s3::internal
+} // namespace s3::stor

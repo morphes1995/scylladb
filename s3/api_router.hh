@@ -7,8 +7,8 @@
 #include <string_view>
 #include "log.hh"
 #include "s3/cache/bucket_cache.hh"
-#include "s3/internal/bucket.hh"
-#include "s3/internal/user.hh"
+#include "s3/stor/bucket.hh"
+#include "s3/stor/user.hh"
 #include "s3/op_tracker.hh"
 #include "s3/cache/user_cache.hh"
 #include "s3_op_handle_result.hh"
@@ -25,7 +25,7 @@ namespace s3{
 
 struct s3_auth_context {
     sstring user_id;
-    internal::user_info_ptr user;
+    stor::user_info_ptr user;
     sstring payload_sha256;
     bool authenticated = false;
 };
@@ -39,7 +39,7 @@ struct s3_req_state{
 
     // Populated by pre_handle() and consumed by do_handle() / post_handle().
     s3_auth_context auth;
-    internal::bucket_info_ptr bucket_info;
+    stor::bucket_info_ptr bucket_info;
     s3::op_guard op_guard;
     std::chrono::steady_clock::time_point start_time = std::chrono::steady_clock::now();
 };

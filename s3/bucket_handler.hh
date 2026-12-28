@@ -8,14 +8,14 @@
 #include <vector>
 
 #include "base_handler.hh"
-#include "internal/objects_list.hh"
+#include "stor/objects_list.hh"
 
 namespace s3 {
 
 inline constexpr uint32_t default_max_keys = 1000;
 
 // Parsed S3 ListObjects (v1 or v2) request parameters together with the derived
-// clustering-key scan bounds passed to `s3::internal::list_objects`.
+// clustering-key scan bounds passed to `s3::stor::list_objects`.
 struct list_objects_params {
     bool is_v2 = true;
     // `prefix`: limits returned keys (and CommonPrefixes) to those starting
@@ -91,7 +91,7 @@ private:
             const sstring& owner_id,
             const sstring& owner_display_name,
             const list_objects_params& params,
-            const std::vector<internal::list_entry>& entries,
+            const std::vector<stor::list_entry>& entries,
             bool is_truncated);
 };
 

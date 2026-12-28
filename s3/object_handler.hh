@@ -38,7 +38,7 @@ private:
     future<s3_op_handle_result> handle_object_head(const s3_req_state& req_state);
 
     future<s3_op_handle_result> query_object_cells(
-        const internal::bucket_info& bucket_info,
+        const stor::bucket_info& bucket_info,
         const sstring& object,
         const std::vector<sstring>& column_names,
         seastar::noncopyable_function<void(const std::string&, bytes_view, s3_op_handle_result&)> handle_cell);

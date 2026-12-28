@@ -20,7 +20,7 @@ namespace service {
 class storage_proxy;
 }
 
-namespace s3::internal {
+namespace s3::stor {
 
 enum class user_role : int16_t {
     regular = 0,
@@ -120,4 +120,4 @@ seastar::future<bool> finalize_delete_user(
         user_status restore_status,
         std::optional<seastar::smp_service_group> ssg = std::nullopt);
 
-} // namespace s3::internal
+} // namespace s3::stor

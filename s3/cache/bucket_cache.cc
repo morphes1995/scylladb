@@ -40,11 +40,11 @@ std::array<utils::observer<uint32_t>, 3> bucket_cache_traits::observe_config(
 future<bucket_cache_traits::value_ptr> bucket_cache_traits::load(
         service::storage_proxy& proxy,
         const sstring& bucket) {
-    auto info = co_await internal::get_bucket(proxy, bucket);
+    auto info = co_await stor::get_bucket(proxy, bucket);
     if (!info) {
         co_return nullptr;
     }
-    co_return make_lw_shared<const internal::bucket_info>(std::move(*info));
+    co_return make_lw_shared<const stor::bucket_info>(std::move(*info));
 }
 
 future<> bucket_cache_traits::drain(

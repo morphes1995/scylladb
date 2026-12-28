@@ -1,5 +1,5 @@
-#include "s3/internal/object.hh"
-#include "s3/internal/common.hh"
+#include "s3/stor/object.hh"
+#include "s3/stor/common.hh"
 
 #include <optional>
 #include <utility>
@@ -21,7 +21,7 @@
 #include "service/storage_proxy.hh"
 #include "utils/assert.hh"
 
-namespace s3::internal {
+namespace s3::stor {
 
 using namespace seastar;
 
@@ -135,4 +135,4 @@ future<> mutate_object(
         db::allow_per_partition_rate_limit::yes);
 }
 
-} // namespace s3::internal
+} // namespace s3::stor

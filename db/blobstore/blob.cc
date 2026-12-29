@@ -1,6 +1,7 @@
 #include "blobstore.hh"
 #include "utils/flush_queue.hh"
-#include "seastar/core/fstream.hh"
+#include <seastar/core/coroutine.hh>
+#include <seastar/core/fstream.hh>
 #include "errors.hh"
 
 static logging::logger blogger("blob");
@@ -84,6 +85,12 @@ db::blob::probe_actual_file_position(bool is_sync){
             co_await fin.skip(aligned_payload_size - payload_overhead_size);// jump to next payload
             pos += (aligned_payload_size - payload_overhead_size);
         }else{
+            if (pos + payload_size > _max_size) {
+                // Unfinished payload record truncated at physical EOF; roll back to last flush marker.
+                blogger.warn("non-sync write blob {} has truncated record at {} (size {}, max_size {}), rolling back to {}",
+                             _desc.filename(), pos, payload_size, _max_size, write_pos_after_last_flush_marker);
+                co_return write_pos_after_last_flush_marker;
+            }
             co_await fin.skip(payload_size);// jump to next payload
             pos += payload_size;
         }
@@ -272,4 +279,43 @@ db::blob::read(blob_offset_type offset, size_t size){
     buffers.remove_prefix(offset - aligned_down_offset);
     buffers.remove_suffix(suffix_to_discard);
     co_return buffers;
+}
+
+future<> db::blob::flush() {
+    if (_closed) {
+        co_return;
+    }
+    // drain _pending_ops
+    co_await _pending_ops.wait_for_pending();
+    if (!_closed && _f && _file_pos > _flush_pos) {
+        co_await do_flush(_file_pos);
+    }
+}
+
+future<> db::blob::close() {
+    if (std::exchange(_closed, true)) {
+        co_return;
+    }
+    try {
+        co_await _pending_ops.close();
+    } catch (...) {
+        blogger.error("Failed while closing and drain pending ops queue for {}: {}", _desc.filename(), std::current_exception());
+    }
+    if (!_f) {
+        co_return;
+    }
+    if (_file_pos > _flush_pos && !_bs->_cfg.debug_omit_payload_flush) {
+        try {
+            co_await _f.flush();
+            _flush_pos = _file_pos;
+        } catch (...) {
+            blogger.error("Failed to flush blob {} during close: {}", _desc.filename(), std::current_exception());
+        }
+    }
+
+    try {
+        co_await _f.close();
+    } catch (...) {
+        blogger.error("Failed to close blob {}: {}", _desc.filename(), std::current_exception());
+    }
 }

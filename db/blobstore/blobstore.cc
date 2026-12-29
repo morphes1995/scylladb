@@ -2,6 +2,8 @@
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/fstream.hh>
 #include <seastar/core/future-util.hh>
+#include <seastar/core/on_internal_error.hh>
+#include <seastar/core/seastar.hh>
 #include <seastar/core/sleep.hh>
 
 #include <boost/regex.hpp>
@@ -76,54 +78,174 @@ db::blobstore::blobstore(blobstore_config &&cfg):
 
 }
 
+db::blobstore::~blobstore() {
+    if (_initialized && !is_shutdown()) {
+        on_internal_error_noexcept(bslogger, "blobstore destroyed without calling shutdown()");
+    }
+}
+
 future<> db::blobstore::init(){
-    auto descs = co_await list_blobs(_cfg.blobstore_dir_location);
-    blob_id_type base_id = 0;
-    for(auto& desc : descs) {
-        // only open blobs belong to this shard
-        // prerequisite: keep the shard number unchanged when scylla restart !, todo : blob data resharding when cpu count change ?
-        if((desc.id() >> max_base_bits) != this_shard_id()){
-            continue;
-        }
-        auto open_flags = open_flags::rw;
-        if(desc.sync_write()){
-            open_flags = open_flags | open_flags::dsync;
+    _initialized = true;
+    std::exception_ptr init_ex;
+    try {
+        auto descs = co_await list_blobs(_cfg.blobstore_dir_location);
+        blob_id_type base_id = 0;
+        for(auto& desc : descs) {
+            // only open blobs belong to this shard
+            // prerequisite: keep the shard number unchanged when scylla restart !,
+            // todo : blob data resharding when cpu count change ?
+            if((desc.id() >> max_base_bits) != this_shard_id()){
+                continue;
+            }
+            auto open_flags = open_flags::rw;
+            if(desc.sync_write()){
+                open_flags = open_flags | open_flags::dsync;
+            }
+
+            auto path = _cfg.blobstore_dir_location + "/" + desc.filename();
+            auto stat = co_await file_stat(path, follow_symlink::no);
+            auto f = co_await open_file_dma(path, open_flags);
+            auto align = f.disk_write_dma_alignment();
+            blob_ptr blob_p= make_shared<blob>(this, std::move(f), desc, align, stat.size);
+            if(desc.sync_write()){
+                _sync_write_blobs[desc.id()] = blob_p;
+            }else{
+                _blobs[desc.id()] = blob_p;
+            }
+            bslogger.debug("open blob: {}, size {}, allocated_size {}, alignment {}", desc.filename(), stat.size, stat.allocated_size, align);
+
+            base_id = std::max(base_id, desc.id() & base_mask);
         }
 
-        auto f = co_await open_file_dma(_cfg.blobstore_dir_location + "/" + desc.filename(), open_flags);
-        auto stat = co_await file_stat(_cfg.blobstore_dir_location + "/" + desc.filename(), follow_symlink::no);
-        auto align = f.disk_write_dma_alignment();
-        blob_ptr blob_p= make_shared<blob>(this, std::move(f), desc, align, stat.size);
-        if(desc.sync_write()){
-            _sync_write_blobs[desc.id()] = blob_p;
-        }else{
-            _blobs[desc.id()] = blob_p;
-        }
-        bslogger.debug("open blob: {}, size {}, allocated_size {}, alignment {}", desc.filename(), stat.size, stat.allocated_size, align);
+        co_await init_blobs_status(_sync_write_blobs, true);
+        co_await init_blobs_status(_blobs, false);
 
-        base_id = std::max(base_id, desc.id() & base_mask);
+        // base blob_id : [shard_id | ts_base_id]
+        blob_id = ( blob_id_type(this_shard_id()) << max_base_bits ) | base_id;
+
+        // start background task in lower priority to reserve sync write blobs in low priority
+        _sync_write_blobs_reserver = with_scheduling_group(_cfg.blob_reserve_sched_group,
+                                                           [this] { return reserve_sync_write_blobs(); });
+
+        bslogger.info("blobs init finished. there are "
+                      " {} sync-write-blobs,"
+                      " {} non-sync-write-blobs,"
+                      " {} reserved sync-write-blobs,"
+                      " blob_id {}, ts_base_id {} ",
+                      _sync_write_blobs.size(), _blobs.size(), _reserved_sync_write_blobs.size(),
+                      blob_id, base_id);
+
+        // init blob_buffered_writer
+        co_await _buffered_writer.init();
+    } catch (...) {
+        init_ex = std::current_exception();
     }
 
-    co_await init_blobs_status(_sync_write_blobs, true);
-    co_await init_blobs_status(_blobs, false);
+    if (init_ex) {
+        co_await shutdown();
+        std::rethrow_exception(std::move(init_ex));
+    }
+}
 
-    // base blob_id : [shard_id | ts_base_id]
-    blob_id = ( blob_id_type(this_shard_id()) << max_base_bits ) | base_id;
+future<> db::blobstore::flush() {
+    auto gh = _gate.try_hold();
+    if (!gh) {
+        // blobstore is shuting down, since do_shutdown() is flushing and closing all blobs anyway,
+        // we just return as a harmless no-op
+        co_return;
+    }
 
-    // start background task in lower priority to reserve sync write blobs in low priority
-    _sync_write_blobs_reserver = with_scheduling_group(_cfg.blob_reserve_sched_group,
-                                                       [this] { return reserve_sync_write_blobs(); });
+    std::vector<blob_ptr> blobs_to_flush;
+    // Blobs are created in monotonic ID order. Scan backwards from the tail and stop
+    // at the first blob that is already sealed and has no in-flight/unflushed writes
+    // (a sync blob may be marked _sealed in is_still_writing() while its last append/flush is still running).
+    for (auto it = _sync_write_blobs.rbegin(); it != _sync_write_blobs.rend(); ++it) {
+        auto& b = it->second;
+        if (b->sealed() && !b->needs_flush()) {
+            break;
+        }
+        blobs_to_flush.push_back(b);
+    }
 
-    bslogger.info("blobs init finished. there are "
-                  " {} sync-write-blobs,"
-                  " {} non-sync-write-blobs,"
-                  " {} reserved sync-write-blobs,"
-                  " blob_id {}, ts_base_id {} ",
-                  _sync_write_blobs.size(), _blobs.size(), _reserved_sync_write_blobs.size(),
-                  blob_id, base_id);
+    // Non-sync blobs are rotated serially by blob_buffered_writer::finish() after flushing,
+    // so only the tail blob can ever be unsealed or have unflushed data.
+    if (!_blobs.empty()) {
+        auto& last = _blobs.rbegin()->second;
+        if (!last->sealed() || last->needs_flush()) {
+            blobs_to_flush.push_back(last);
+        }
+    }
 
-    // init blob_buffered_writer
-    co_await _buffered_writer.init();
+    for (auto& b : blobs_to_flush) {
+        co_await b->flush();
+    }
+}
+
+future<> db::blobstore::shutdown() {
+    if (!_shutdown_promise) {
+        _shutdown_promise.emplace();
+        bslogger.info("Shutting down blobstore");
+        std::exception_ptr ex;
+        try {
+            co_await do_shutdown();
+        } catch (...) {
+            ex = std::current_exception();
+            bslogger.error("Error during blobstore shutdown: {}", ex);
+        }
+        if (ex) {
+            _shutdown_promise->set_exception(ex);
+        } else {
+            _shutdown_promise->set_value();
+        }
+        bslogger.info("Shutting down blobstore complete");
+    }
+    co_await _shutdown_promise->get_shared_future();
+}
+
+future<> db::blobstore::do_shutdown() {
+    // Close the gate first: rejects new external calls with gate_closed_exception
+    // while allowing already in-flight operations to finish cleanly.
+    auto gate_close_fut = _gate.close();
+
+    // Pop queued reserved blobs before calling queue::abort(), because queue::abort()
+    // destroys queued elements without closing their underlying seastar::file handles.
+    std::vector<blob_ptr> reserved_to_close;
+    reserved_to_close.reserve(_reserved_sync_write_blobs.size());
+    while (!_reserved_sync_write_blobs.empty()) {
+        reserved_to_close.push_back(_reserved_sync_write_blobs.pop());
+    }
+    // Wake up any fiber blocked on an empty/full reserve queue.
+    _reserved_sync_write_blobs.abort(std::make_exception_ptr(seastar::gate_closed_exception{}));
+    if (_sync_write_blob_allocating) {
+        // Wait for any sync write blob allocation future to settle.
+        co_await _sync_write_blob_allocating->get_future().handle_exception([](auto) {});
+    }
+
+    // Wait for all active gate holders to exit.
+    co_await std::move(gate_close_fut);
+
+    try {
+        // Wait for background sync blob reserver fiber to quit.
+        co_await std::move(_sync_write_blobs_reserver);
+    } catch (...) {
+        bslogger.warn("Background sync blob reserver exited with error during shutdown: {}", std::current_exception());
+    }
+
+    // Flush and close buffered writer before closing underlying non-sync blob files.
+    co_await _buffered_writer.close();
+
+    // close all reserved blob files, sync write blob files, non-sync write blob files gracefully
+    for (auto& b : reserved_to_close) {
+        co_await b->close();
+    }
+    auto sync_blobs = std::exchange(_sync_write_blobs, {});
+    for (auto& [id, b] : sync_blobs) {
+        co_await b->close();
+    }
+    auto non_sync_blobs = std::exchange(_blobs, {});
+    for (auto& [id, b] : non_sync_blobs) {
+        co_await b->close();
+    }
 }
 
 
@@ -143,28 +265,44 @@ db::blobstore::init_blobs_status(std::map<blob_id_type, blob_ptr>& blobs, bool s
         may_half_full_blob_it = blobs.find(may_half_full_blob_id);
         // move all blobs next may_half_full_blob from _sync_write_blobs to _reserved_sync_write_blobs
         for (auto it = std::next(may_half_full_blob_it); it != blobs.end(); ++it) {
-            bool added = _reserved_sync_write_blobs.push(std::move(it->second));
-            if(!added){
-                // todo user may change max_reserve_blobs option to a small number,
-                // in this case we need delete those extra blob file
-                throw Unsupported_change_max_reserve_blobs();
+            if (_reserved_sync_write_blobs.full() || !_reserved_sync_write_blobs.push(std::move(it->second))) {
+                auto extra_blob = std::move(it->second);
+                auto path = _cfg.blobstore_dir_location + "/" + extra_blob->name();
+                bslogger.info("Removing extra unused reserved sync blob {} , because exceeding max_reserve_blobs ({})",
+                              extra_blob->name(), _cfg.max_reserve_blobs);
+                co_await extra_blob->close();
+                co_await remove_file(path).handle_exception([path](std::exception_ptr ep) {
+                    bslogger.warn("Failed to remove extra reserved blob {}: {}", path, ep);
+                });
             }
         }
         blobs.erase(std::next(may_half_full_blob_it), blobs.end());
     }
 
     // 2 probe the may_half_full_blob real file pos
-    auto file_pos = co_await may_half_full_blob_it->second->probe_actual_file_position(synced);
-    SCYLLA_ASSERT( file_pos % may_half_full_blob_it->second->get_alignment() == 0);
+    auto& may_half_full_blob = may_half_full_blob_it->second;
+    auto file_pos = co_await may_half_full_blob->probe_actual_file_position(synced);
+    SCYLLA_ASSERT( file_pos % may_half_full_blob->get_alignment() == 0);
 
-    may_half_full_blob_it->second->set_file_pos(file_pos);
-    if(may_half_full_blob_it->second->get_max_size() <= file_pos){
-        may_half_full_blob_it->second->set_sealed();
+    if (!synced && file_pos < may_half_full_blob->get_max_size()) {
+        // Punch out any uncommitted flush data beyond the last flush_marker so
+        // stale bytes cannot confuse subsequent startup probes and blocks are reclaimed.
+        auto f = may_half_full_blob->get_backed_file();
+        co_await f.truncate(file_pos);
+        co_await f.truncate(may_half_full_blob->get_max_size());
+        co_await f.flush();
+    }
+
+    may_half_full_blob->set_file_pos(file_pos);
+    may_half_full_blob->mark_flushed();
+    if(may_half_full_blob->get_max_size() <= file_pos){
+        may_half_full_blob->set_sealed();
     }
 
     // 3 set all blob before may_half_full_blob sealed
     for (auto it = blobs.begin(); it != may_half_full_blob_it; ++it) {
         it->second->set_file_pos(it->second->get_max_size());
+        it->second->mark_flushed();
         it->second->set_sealed();
     }
 
@@ -227,6 +365,7 @@ future<std::optional<bool>> db::blobstore::extract_and_append_payload(const sche
 
 future<>
 db::blobstore::read_payload(const schema& schema, row& row) {
+    auto gh = _gate.hold();
     object_meta_columns cols(schema);
 
     if (read_cell_value<bool>(row, cols.inlined, *boolean_type)) {
@@ -248,7 +387,8 @@ db::blobstore::read_payload(const schema& schema, row& row) {
 
 future<std::optional<bool>>
 db::blobstore::add_payload_before_commitlog(const schema& schema, row& row, size_t threshold) {
-    return extract_and_append_payload(schema, row, threshold, [this](managed_bytes_view payload, size_t size) -> future<payload_pos> {
+    auto gh = _gate.hold();
+    co_return co_await extract_and_append_payload(schema, row, threshold, [this](managed_bytes_view payload, size_t size) -> future<payload_pos> {
         auto b = co_await writing_sync_write_blob(size);
         co_return co_await b->append(payload, size);
     });
@@ -257,7 +397,8 @@ db::blobstore::add_payload_before_commitlog(const schema& schema, row& row, size
 future<std::optional<bool>>
 db::blobstore::add_payload_on_flush(const schema& schema, row& row,
         size_t threshold, lw_shared_ptr<payload_flush_state>& state) {
-    return extract_and_append_payload(schema, row, threshold, [this, &state](managed_bytes_view payload, size_t size) {
+    auto gh = _gate.hold();
+    co_return co_await extract_and_append_payload(schema, row, threshold, [this, &state](managed_bytes_view payload, size_t size) {
         return make_ready_future<payload_pos>(_buffered_writer.append_record(payload, size, state));
     });
 }
@@ -270,6 +411,7 @@ void db::blobstore::end_flush() noexcept {
 }
 
 void db::blobstore::finish(lw_shared_ptr<db::payload_flush_state> state){
+    auto gh = _gate.hold();
     _buffered_writer.finish(state);
 }
 
@@ -282,23 +424,18 @@ db::blobstore::read_payload(blob_id_type blob_id, blob_offset_type offset, int64
     auto it = blob_it != _blobs.end() ? blob_it : sync_blob_it;
 
     auto payload = co_await it->second->read(offset, size_t(size));
-    co_return  payload;
+    co_return payload;
 }
 
 future<db::blobstore::blob_ptr> db::blobstore::writing_blob(size_t size) {
     if (_blobs.empty() || !_blobs.rbegin()->second->is_still_writing(size)) {
-        return _blob_create_semaphore.wait().then([this, size]() {
-            // double check
-            if (_blobs.empty() || !_blobs.rbegin()->second->is_still_writing(size)) {
-                return new_blob(false);
-            }else{
-               return make_ready_future<blob_ptr>(_blobs.rbegin()->second);
-            }
-        }).finally([this]() {
-            _blob_create_semaphore.signal();
-        });
+        auto units = co_await get_units(_blob_create_semaphore, 1);
+        // double check
+        if (_blobs.empty() || !_blobs.rbegin()->second->is_still_writing(size)) {
+            co_return co_await new_blob(false);
+        }
     }
-    return make_ready_future<blob_ptr>(_blobs.rbegin()->second);
+    co_return _blobs.rbegin()->second;
 }
 
 future<db::blobstore::blob_ptr> db::blobstore::writing_sync_write_blob(size_t size) {
@@ -316,6 +453,8 @@ future<db::blobstore::blob_ptr> db::blobstore::writing_sync_write_blob(size_t si
                     f.get(); // maybe force exception
                     continue;
                 }
+            } catch (const seastar::gate_closed_exception&) {
+                throw;
             } catch (...) {
                 bslogger.error("Failed to create new sync write blob : {}", std::current_exception());
                 continue;
@@ -355,73 +494,111 @@ future<db::blobstore::blob_ptr> db::blobstore::new_blob(bool sync_write){
 }
 
 future<> db::blobstore::reserve_sync_write_blobs() {
-    while (!_shutdown) {
-        co_await _reserved_sync_write_blobs.not_full();
-        if (_shutdown) {
+    while (!is_shutdown()) {
+        try {
+            co_await _reserved_sync_write_blobs.not_full();
+        } catch (...) {
             break;
         }
+        if (is_shutdown()) {
+            break;
+        }
+        blob_ptr unused_blob;
         try {
             // todo when _reserved_sync_write_blobs reach low water mark , increase io priority , data among all shards may be not even
             // todo handle disk full error
             auto blob = co_await new_sync_write_blob();
-            auto blob_name = blob->name();
-            auto ret = _reserved_sync_write_blobs.push(std::move(blob));
-            if (!ret) {
-                bslogger.error("blob reserve is full! Ignoring and trying to continue, rare happen");
+            if (is_shutdown()) {
+                unused_blob = std::move(blob);
+            } else {
+                auto blob_name = blob->name();
+                if (!_reserved_sync_write_blobs.push(std::move(blob))) {
+                    bslogger.error("blob reserve is full! Closing extra reserved blob {}", blob_name);
+                    unused_blob = std::move(blob);
+                } else {
+                    bslogger.info("reserved blob {} created and pushed to _reserved_sync_write_blobs , curr count {}",
+                                  blob_name, _reserved_sync_write_blobs.size());
+                    continue;
+                }
             }
-            bslogger.info("reserved blob {} created and pushed to _reserved_sync_write_blobs , curr count {}",
-                          blob_name, _reserved_sync_write_blobs.size());
-            continue;
         } catch (...) {
             bslogger.error("Exception in blob reservation: {}", std::current_exception());
         }
-        co_await seastar::sleep(100ms);
+
+        if (unused_blob) {
+            co_await unused_blob->close();
+        }
     }
 }
 
 future<db::blobstore::blob_ptr> db::blobstore::new_sync_write_blob(){
     blob_descriptor d(next_blob_id(), true);
     size_t max_size = _cfg.blob_size_in_mb << 20;
-    //open without do_dsync for pre-allocation
-    auto f = co_await open_file_dma(_cfg.blobstore_dir_location + "/" + d.filename(), open_flags::rw | open_flags::create);
-    co_await f.allocate(0, max_size);
-    size_t align = f.disk_write_dma_alignment();
-    size_t buf_size = align_up<size_t>(16 * 1024, size_t(align));
-    size_t zerofill_size = max_size;
-    auto rem = zerofill_size;
+    sstring final_path = _cfg.blobstore_dir_location + "/" + d.filename();
+    sstring tmp_path = _cfg.blobstore_dir_location + "/." + d.filename() + ".tmp";
 
-    auto buf = temporary_buffer<char>::aligned(align, buf_size);
-    std::fill(buf.get_write(), buf.get_write() + buf.size(), 0);
-    while (rem != 0) {
-        static constexpr size_t max_write = 128 * 1024;
-        auto n = std::min(max_write / buf_size, 1 + rem / buf_size);
+    file tmp_f;
+    bool tmp_created = false;
+    std::exception_ptr prealloc_ex;
+    try {
+        // Pre-allocate and zero-fill under a hidden temporary filename so a crash
+        // or ENOSPC never leaves a half-created sync blob visible on startup.
+        tmp_f = co_await open_file_dma(tmp_path, open_flags::rw | open_flags::create | open_flags::truncate);
+        tmp_created = true;
+        co_await tmp_f.allocate(0, max_size);
+        size_t align = tmp_f.disk_write_dma_alignment();
+        size_t buf_size = align_up<size_t>(16 * 1024, size_t(align));
+        size_t rem = max_size;
 
-        std::vector<iovec> v;
-        v.reserve(n);
-        size_t m = 0;
-        while (m < rem && m < max_write) {
-            auto s = std::min(rem - m, buf_size);
-            v.emplace_back(iovec{ buf.get_write(), s});
-            m += s;
+        auto buf = temporary_buffer<char>::aligned(align, buf_size);
+        std::fill(buf.get_write(), buf.get_write() + buf.size(), 0);
+        while (rem != 0) {
+            static constexpr size_t max_write = 128 * 1024;
+            auto n = std::min(max_write / buf_size, 1 + rem / buf_size);
+
+            std::vector<iovec> v;
+            v.reserve(n);
+            size_t m = 0;
+            while (m < rem && m < max_write) {
+                auto s = std::min(rem - m, buf_size);
+                v.emplace_back(iovec{ buf.get_write(), s});
+                m += s;
+            }
+            auto s = co_await tmp_f.dma_write(max_size - rem, std::move(v));
+            if (!s) [[unlikely]] {
+                on_internal_error(bslogger, format("dma_write returned 0: max_size={} rem={} iovec.n={}", max_size, rem, n));
+            }
+            rem -= s;
+            co_await coroutine::maybe_yield();
         }
-        auto s = co_await f.dma_write(max_size - rem, std::move(v));
-        if (!s) [[unlikely]] {
-            on_internal_error(bslogger, format("dma_write returned 0: max_size={} rem={} iovec.n={}", max_size, rem, n));
-        }
-        rem -= s;
-        co_await coroutine::maybe_yield();
+
+        // sync metadata (size/written)
+        co_await tmp_f.flush();
+        co_await tmp_f.close();
+        tmp_f = file{};
+
+        co_await rename_file(tmp_path, final_path);
+        tmp_created = false;
+    } catch (...) {
+        prealloc_ex = std::current_exception();
     }
 
-    // sync metadata (size/written)
-    co_await f.flush();
-    co_await f.close();
-    // reopen with o_dsync
-    f = co_await open_file_dma(_cfg.blobstore_dir_location + "/" + d.filename(), open_flags::rw | open_flags::dsync);
-    auto size =co_await f.size();
-    SCYLLA_ASSERT(size == max_size);
-    align = f.disk_write_dma_alignment();
+    if (prealloc_ex) {
+        if (tmp_f) {
+            co_await tmp_f.close();
+        }
+        if (tmp_created) {
+            co_await remove_file(tmp_path);
+        }
+        std::rethrow_exception(std::move(prealloc_ex));
+    }
 
-    blob_ptr blob_p= make_shared<blob>(this, std::move(f), d, align, size);
+    // reopen with o_dsync
+    tmp_f = co_await open_file_dma(final_path, open_flags::rw | open_flags::dsync);
+    auto size = co_await tmp_f.size();
+    SCYLLA_ASSERT(size == max_size);
+    size_t align = tmp_f.disk_write_dma_alignment();
+    blob_ptr blob_p = make_shared<blob>(this, std::move(tmp_f), d, align, size);
     bslogger.info("blob file {} opening with o_dsync created. alignment {}, max size {}", d.filename(), align, size);
     co_return blob_p;
 }
@@ -430,17 +607,50 @@ future<std::vector<db::blob_descriptor>>
 db::blobstore::list_blobs(sstring &dirname) const {
     auto blob_dir = co_await open_checked_directory(commit_error_handler, dirname);
     std::vector<db::blob_descriptor> result;
+    std::vector<sstring> stale_tmp_files;
 
-    auto h = blob_dir.list_directory([&](directory_entry de) -> future<> {
-        auto type = de.type;
-        if (!type && !de.name.empty()) {
-            type = co_await file_type(dirname + "/" + de.name);
-        }
-        if (type == directory_entry_type::regular && de.name[0] != '.') {
+    std::exception_ptr list_ex;
+    try {
+        auto h = blob_dir.list_directory([&](directory_entry de) -> future<> {
+            auto type = de.type;
+            if (!type && !de.name.empty()) {
+                type = co_await file_type(dirname + "/" + de.name);
+            }
+            if (type != directory_entry_type::regular || de.name.empty()) {
+                co_return;
+            }
+            if (de.name[0] == '.') {
+                constexpr std::string_view tmp_suffix = ".tmp";
+                if (std::string_view(de.name).ends_with(tmp_suffix)) {
+                    db::blob_descriptor tmp_desc(std::string(de.name.data() + 1, de.name.size() - 1 - tmp_suffix.size()));
+                    if ((tmp_desc.id() >> max_base_bits) == this_shard_id()) {
+                        stale_tmp_files.push_back(dirname + "/" + de.name);
+                    }
+                }
+                co_return;
+            }
             result.emplace_back(de.name);
-        }
-    });
-    co_await h.done(); // wait for list finish
+        });
+
+        // wait for list finish
+        co_await h.done();
+    } catch (...) {
+        list_ex = std::current_exception();
+    }
+
+    co_await blob_dir.close();
+
+    if (list_ex) {
+        std::rethrow_exception(std::move(list_ex));
+    }
+
+    for (const auto& stale_path : stale_tmp_files) {
+        bslogger.info("Removing stale temporary blob file {}", stale_path);
+        co_await remove_file(stale_path).handle_exception([&stale_path](std::exception_ptr ep) {
+            bslogger.warn("Failed to remove stale temporary blob file {}: {}", stale_path, ep);
+        });
+    }
+
     co_return result;
 }
 

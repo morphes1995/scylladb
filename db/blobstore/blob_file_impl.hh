@@ -41,8 +41,9 @@ public:
         return make_ready_future<>();
     }
 
-    virtual future<> truncate(uint64_t length) override {
-        return _f.truncate(length + base_offset());
+    virtual future<> truncate(uint64_t /*length*/) override {
+        // Pre-sized blob files must never be shrunk by file_data_sink_impl on unaligned flushes.
+        return make_ready_future<>();
     }
 
     virtual future<struct stat> stat(void) override {

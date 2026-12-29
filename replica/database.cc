@@ -2261,6 +2261,11 @@ future<> database::stop() {
         co_await _schema_commitlog->shutdown();
         dblog.info("Shutting down schema commitlog complete");
     }
+    if (_blobstore) {
+        dblog.info("Shutting down blobstore");
+        co_await _blobstore->shutdown();
+        dblog.info("Shutting down blobstore complete");
+    }
     co_await _view_update_concurrency_sem.wait(max_memory_pending_view_updates());
     if (_commitlog) {
         co_await _commitlog->release();
@@ -2779,6 +2784,9 @@ future<> database::drain() {
     co_await _commitlog->shutdown();
     if (_schema_commitlog) {
         co_await _schema_commitlog->shutdown();
+    }
+    if (_blobstore) {
+        co_await _blobstore->flush();
     }
     b.cancel();
 }

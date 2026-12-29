@@ -1,7 +1,9 @@
 #include "blob_buffered_writer.hh"
 #include "blob_file_impl.hh"
 #include "blobstore.hh"
-#include "seastar/core/fstream.hh"
+#include <seastar/core/coroutine.hh>
+#include <seastar/core/fstream.hh>
+#include <seastar/core/on_internal_error.hh>
 #include "errors.hh"
 
 namespace db{
@@ -97,13 +99,14 @@ void blob_buffered_writer::finish(lw_shared_ptr<db::payload_flush_state> state) 
         if (_blob->get_file_pos() >= _blob->get_max_size()) {
             // file size reach the limit, flush and close the stream
             flush_and_close();
+            _blob->mark_flushed();
             _blob->set_sealed();
             // re-init output_stream base on new writing blob
             init().get();
         } else {
             // only flush, output_stream on the current blob can still appendable
             _out.flush().get();
-
+            _blob->mark_flushed();
         }
     } catch (...) {
         throw std::runtime_error(format("failed to finish blob buffered writer: {}", std::current_exception()));
@@ -133,14 +136,31 @@ void blob_buffered_writer::flush_and_close() {
     }
 }
 
-blob_buffered_writer::~blob_buffered_writer() {
+future<> blob_buffered_writer::close() {
+    auto lock = co_await get_units(_mutex, 1);
     if (_closed) {
-        return;
+        co_return;
     }
+
+    auto filename = get_filename();
+    _closed = true;
     try {
-        _out.close().get();
+        // output_stream::close() flushes any remaining buffered bytes (file_data_sink_impl
+        // zero-pads an unaligned tail to DMA alignment without writing a 0xFFFFFFFF flush_marker),
+        // and blob_file_impl::truncate() is a no-op so the pre-sized blob file is never shrunk.
+        co_await _out.close();
+        _blob->mark_flushed();
     } catch (...) {
-        bbwlogger.warn("Error while auto-closing {}: {}. Ignored.", get_filename(), std::current_exception());
+        bbwlogger.error("Error while closing {}: {}", filename, std::current_exception());
+    }
+    _blob = nullptr;
+}
+
+blob_buffered_writer::~blob_buffered_writer() {
+    if (!_closed) {
+        on_internal_error_noexcept(bbwlogger, format(
+            "blob_buffered_writer for {} destroyed without calling close()",
+            _blob ? get_filename() : "<none>"));
     }
 }
 

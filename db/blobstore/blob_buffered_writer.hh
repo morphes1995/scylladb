@@ -13,7 +13,7 @@ class blob;
 using blob_ptr = ::shared_ptr<blob>;
 
 // leverage file_data_sink_impl, append payload data to blob file in buffered fashion
-// method Must be called in a seastar thread
+// method Must be called in a seastar thread, except close and destructor
 class blob_buffered_writer {
     blobstore* _bs;
     // protect the output_stream in multi fiber case
@@ -27,12 +27,14 @@ public:
     {}
 
     future<> init();
-
-    // Must be called in a seastar thread.
+    // only called when bs shutdown
+    future<> close();
+    // only called when bs shutdown
     virtual ~blob_buffered_writer();
     blob_buffered_writer(const blob_buffered_writer&) = delete;
     blob_buffered_writer(blob_buffered_writer&& x) noexcept
-        : _out(std::move(x._out))
+        : _bs(x._bs)
+        , _out(std::move(x._out))
         , _blob(std::move(x._blob))
         , _closed(x._closed)
     {

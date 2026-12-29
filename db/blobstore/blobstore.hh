@@ -1,6 +1,8 @@
 #pragma once
 
 #include <seastar/core/future.hh>
+#include <seastar/core/gate.hh>
+#include <seastar/core/shared_future.hh>
 #include <seastar/core/semaphore.hh>
 #include <seastar/core/stream.hh>
 #include <seastar/core/rwlock.hh>
@@ -60,6 +62,7 @@ struct blob_descriptor{
 class blob;
 
 class blobstore{
+    friend class blob_buffered_writer;
 public:
     using blob_ptr = ::shared_ptr<blob>;
     using buffer_type = fragmented_temporary_buffer;
@@ -67,8 +70,11 @@ public:
 
     blobstore_config _cfg;
     blobstore(blobstore_config &&cfg);
+    ~blobstore();
     future<> init();
-    future<blob_ptr> writing_blob(size_t size);
+    future<> flush();
+    future<> shutdown();
+    bool is_shutdown() const noexcept { return _gate.is_closed(); }
 
     buffer_type acquire_buffer(size_t s, size_t alignment);
     // return whether payload extract to blobstore or not
@@ -94,11 +100,16 @@ private:
     using timeout_exception_factory = default_timeout_exception_factory;
     basic_semaphore<timeout_exception_factory> _active_blob_flush_semaphore;
 
-    bool _shutdown = false;
+    seastar::gate _gate;
+    std::optional<seastar::shared_promise<>> _shutdown_promise;
+    bool _initialized = false;
+
+    future<> do_shutdown();
 
     blob_id_type next_blob_id(){
         return ++ blob_id;
     }
+    future<blob_ptr> writing_blob(size_t size);
     future<blob_ptr> new_blob(bool sync_write);
     future<blob_ptr> writing_sync_write_blob(size_t size);
     future<> reserve_sync_write_blobs();
@@ -133,11 +144,12 @@ public:
 
     blob(blobstore *bs, file&& f, const blob_descriptor& d, size_t align, size_t max_size, size_t file_pos = 0):
          _bs(bs)
-         , _f(f)
+         , _f(std::move(f))
          , _desc(d)
          , _alignment(align)
          , _max_size(max_size)
          , _file_pos(file_pos)
+         , _flush_pos(file_pos)
          , _pending_ops(true)
     {
         if (_file_pos >= max_size){
@@ -154,17 +166,21 @@ public:
     }
     void set_sealed() { _sealed = true; };
     void set_file_pos(uint64_t file_pos) { _file_pos = file_pos; };
+    void mark_flushed() { _flush_pos = _file_pos; };
     file get_backed_file() { return _f; };
     size_t get_max_size(){ return _max_size; };
     size_t get_alignment(){ return _alignment; };
     uint64_t get_file_pos(){ return _file_pos; };
     bool sealed(){ return _sealed; };
+    bool needs_flush() const { return !_pending_ops.empty() || _file_pos > _flush_pos; };
     future<uint64_t> probe_actual_file_position(bool is_sync);
     future<bool> has_valid_header();
     bool sync_write() { return _desc.sync_write(); };
 
     future<payload_pos> append(managed_bytes_view payload_view, size_t size);
     future<fragmented_temporary_buffer> read(blob_offset_type offset, size_t size);
+    future<> flush();
+    future<> close();
 
 private:
     blobstore *_bs;
@@ -179,6 +195,7 @@ private:
 
     rwlock _lock; // used as a barrier between write & flush
     bool _sealed = false;
+    bool _closed = false;
     future<> do_flush(uint64_t pos);
 };
 

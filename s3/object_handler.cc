@@ -1,10 +1,15 @@
 #include "object_handler.hh"
+
+#include <algorithm>
+#include <limits>
+
 #include "api_router.hh"
 #include "data_dictionary/data_dictionary.hh"
 #include "s3/stor/object.hh"
 #include "types/types.hh"
 #include "s3/util/crypto.hh"
 #include "s3/util/http.hh"
+#include "s3/util/string.hh"
 #include "s3/util/time.hh"
 #include "utils/hashers.hh"
 
@@ -52,27 +57,40 @@ object_handler::do_handle(s3_req_state& req_state) {
 }
 
 
-future<object_handler::payload_info>
-object_handler::read_and_hash_payload(input_stream<char>& stream, int32_t size, bool compute_sha256) {
-    auto reader = fragmented_temporary_buffer::reader();
-    auto buf = co_await reader.read_exactly(stream, size);
-    auto view = fragmented_temporary_buffer::view(buf);
+future<std::optional<object_handler::payload_info>>
+object_handler::read_and_hash_payload(input_stream<char>& stream, size_t size, bool compute_sha256) {
+    std::vector<temporary_buffer<char>> fragments;
+    if (size > 0) {
+        // Seastar ramps socket read buffers from 8 KB up to 128 KB; reserve for steady-state 128 KB chunks + ramp-up.
+        fragments.reserve(std::min<size_t>(size / (128 * 1024) + 8, (size + 8191) / 8192));
+    }
 
-    md5_hasher h;
-    sha256_hasher sha;
-    for (auto&& frag : view) {
-        ologger.debug("frag size {}", frag.size());
-        const char* data = reinterpret_cast<const char*>(frag.data());
-        h.update(data, frag.size());
-        if (compute_sha256) {
-            sha.update(data, frag.size());
+    md5_hasher md5;
+    std::optional<sha256_hasher> sha;
+    if (compute_sha256) {
+        sha.emplace();
+    }
+
+    size_t remaining = size;
+    while (remaining > 0) {
+        auto chunk = co_await stream.read_up_to(remaining);
+        if (chunk.empty()) {
+            ologger.warn("Unexpected EOF while reading object payload: {} of {} bytes remaining", remaining, size);
+            co_return std::nullopt;
         }
+        ologger.debug("read payload chunk size {}", chunk.size());
+        md5.update(chunk.get(), chunk.size());
+        if (sha) {
+            sha->update(chunk.get(), chunk.size());
+        }
+        remaining -= chunk.size();
+        fragments.emplace_back(std::move(chunk));
     }
 
     co_return payload_info{
-        .buffer = std::move(buf),
-        .md5sum = to_sstring(h.finalize()),
-        .sha256sum = compute_sha256 ? sstring(to_hex(sha.finalize())) : sstring{},
+        .buffer = fragmented_temporary_buffer(std::move(fragments), size),
+        .md5sum = to_sstring(md5.finalize()),
+        .sha256sum = sha ? sstring(to_hex(sha->finalize())) : sstring{},
     };
 }
 
@@ -128,6 +146,39 @@ object_handler::query_object_cells(
     co_return res;
 }
 
+static std::optional<s3_op_handle_result> validate_and_extract_put_content_length(const request& req, uint32_t& out_size) {
+    // Seastar routes Transfer-Encoding: chunked to chunked_source_impl and leaves req.content_length == 0.
+    // PutObject requires an explicit Content-Length without chunked transfer encoding.
+    if (auto te_it = req._headers.find("Transfer-Encoding");
+        te_it != req._headers.end() && !trim_ascii_whitespace(te_it->second).empty()) {
+        return make_error_result(
+            reply::status_type::not_implemented,
+            "NotImplemented",
+            "Transfer-Encoding is not supported for PutObject currently; specify Content-Length.");
+    }
+
+    auto cl_it = req._headers.find("Content-Length");
+    if (cl_it == req._headers.end()) {
+        return make_error_result(
+            reply::status_type::length_required,
+            "MissingContentLength",
+            "You must provide the Content-Length HTTP header.");
+    }
+
+    uint32_t parsed_len = 0;
+    const std::string_view cl_val = trim_ascii_whitespace(cl_it->second);
+    if (!parse_uint32(cl_val, parsed_len)
+        || parsed_len > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+        return make_error_result(
+            reply::status_type::bad_request,
+            "InvalidArgument",
+            "Invalid Content-Length HTTP header.");
+    }
+
+    out_size = parsed_len;
+    return std::nullopt;
+}
+
 future<s3_op_handle_result>
 object_handler::handle_object_put(s3_req_state& req_state) {
     const stor::bucket_info& bucket_info = *req_state.bucket_info;
@@ -135,18 +186,28 @@ object_handler::handle_object_put(s3_req_state& req_state) {
     const sstring& object = req_state.object;
     request& req = *req_state.req;
 
-    int32_t size = req.content_length;
+    uint32_t content_length = 0;
+    if (auto err = validate_and_extract_put_content_length(req, content_length)) {
+        co_return std::move(*err);
+    }
+    const int32_t size = static_cast<int32_t>(content_length);
     const bool verify_sha256 = is_sha256_hex(req_state.auth.payload_sha256);
-    auto payload = co_await read_and_hash_payload(*req.content_stream, size, verify_sha256);
+    auto payload_opt = co_await read_and_hash_payload(*req.content_stream, content_length, verify_sha256);
+    if (!payload_opt) {
+        co_return make_error_result(
+            reply::status_type::bad_request,
+            "IncompleteBody",
+            "You did not provide the number of bytes specified by the Content-Length HTTP header.");
+    }
+    auto& payload = *payload_opt;
     if (verify_sha256 && !constant_time_hex_equal(payload.sha256sum, req_state.auth.payload_sha256)) {
         co_return make_error_result(
             reply::status_type::bad_request,
             "XAmzContentSHA256Mismatch",
             "The provided 'x-amz-content-sha256' header does not match what was computed from body.");
     }
-    auto payload_view = fragmented_temporary_buffer::view(payload.buffer);
     ologger.debug("object {} in bucket {} ({}), md5 hash: {}, size {}",
-            object, bucket, bucket_info.id, payload.md5sum, payload_view.size_bytes());
+            object, bucket, bucket_info.id, payload.md5sum, payload.buffer.size_bytes());
 
     try {
         co_await stor::mutate_object(
@@ -158,7 +219,10 @@ object_handler::handle_object_put(s3_req_state& req_state) {
             [&] (const schema& s, deletable_row& row, api::timestamp_type now) {
                 apply_live_cell(s, row, bytes("size"), now, int32_type->decompose(size));
                 apply_live_cell(s, row, bytes("etag"), now, utf8_type->decompose(payload.md5sum));
-                apply_live_cell(s, row, bytes("payload"), now, payload_view);
+                apply_live_cell(s, row, bytes("payload"), now, fragmented_temporary_buffer::view(payload.buffer));
+                // Release HTTP receive buffers immediately now that the cell owns its copy,
+                // rather than pinning them across storage_proxy::mutate() disk/network I/O.
+                payload.buffer = {};
                 apply_live_cell(s, row, bytes("inlined"), now, boolean_type->decompose(true));
             });
     } catch (...) {

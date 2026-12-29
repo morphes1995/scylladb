@@ -128,8 +128,9 @@ db::blob::has_valid_header(){
     co_return true;
 }
 
+template <FragmentRange Range>
 future<db::payload_pos>
-db::blob::append(managed_bytes_view payload_view, size_t size){
+db::blob::append_range(const Range& payload_range, size_t size) {
     SCYLLA_ASSERT(_desc.sync_write());
     uint32_t payload_size = size;
     size_t overhead_size = payload_overhead_size;
@@ -152,9 +153,9 @@ db::blob::append(managed_bytes_view payload_view, size_t size){
         out.write(reinterpret_cast<const char*>(&blob_header_magic), sizeof(blob_header_magic));
         out.fill(0, blob_header_size - sizeof(blob_header_magic)); // reserved space
     }
-    out.write(reinterpret_cast<char*>(&payload_size), sizeof(payload_size));
+    out.write(reinterpret_cast<const char*>(&payload_size), sizeof(payload_size));
     // todo: add crc and payload object meta info
-    for (bytes_view fragment : fragment_range(payload_view)) {
+    for (bytes_view fragment : payload_range) {
         out.write(reinterpret_cast<const char*>(fragment.data()), fragment.size());
     }
     out.fill(0, padding);
@@ -210,6 +211,16 @@ db::blob::append(managed_bytes_view payload_view, size_t size){
      });
 
     co_return pos;
+}
+
+future<db::payload_pos>
+db::blob::append(managed_bytes_view payload_view, size_t size) {
+    return append_range(fragment_range(payload_view), size);
+}
+
+future<db::payload_pos>
+db::blob::append(serialized_bytes_view payload_view, size_t size) {
+    return append_range(payload_view, size);
 }
 
 future<> db::blob::do_flush(uint64_t pos) {

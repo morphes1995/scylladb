@@ -1931,26 +1931,15 @@ future<> database::do_apply(schema_ptr s, const frozen_mutation& m, tracing::tra
         }
     }
 
-    if(s->is_s3_object_meta_table()
-       && _cfg.enable_extraction_payload_before_cl()
-       // compare extract threshold with frozen mutation size to avoid unnecessary unfreeze overhead
-       && m.representation().size() > _cfg.object_payload_extract_threshold_before_cl()){
-        dblog.debug("frozen mutation size {}, threshold {}", m.representation().size(),  _cfg.object_payload_extract_threshold_before_cl() << 20);
-        std::optional<bool> mutation_updated = false;
-        mutation origin_mutation = m.unfreeze(s);
-        mutation_partition& mp = origin_mutation.partition();
-        for (rows_entry& re : mp.mutable_clustered_rows()) {
-            deletable_row& row = re.row();
-            auto payload_extracted = co_await _blobstore->add_payload_before_commitlog(*s, row.cells(),
-                                                                                       0 /* payload always extracted to blobstore when reach there  */);
-            if(payload_extracted.value_or(false)){
-                mutation_updated = true;
-            }
-        }
-        if(mutation_updated){
-            const_cast<frozen_mutation&>(m) = freeze(origin_mutation);
-        }
+    std::optional<frozen_mutation> extracted_m;
+    if (s->is_s3_object_meta_table()
+        && _blobstore
+        && _cfg.enable_extraction_payload_before_cl()
+        && m.representation().size() > _cfg.object_payload_extract_threshold_before_cl()) {
+        dblog.debug("frozen mutation size {}, threshold {}", m.representation().size(), _cfg.object_payload_extract_threshold_before_cl());
+        extracted_m = co_await _blobstore->extract_payload_before_commitlog(*s, m, _cfg.object_payload_extract_threshold_before_cl());
     }
+    const frozen_mutation& effective_m = extracted_m ? *extracted_m : m;
 
 
     sync = sync || db::commitlog::force_sync(s->wait_for_sync_to_commitlog());
@@ -1965,7 +1954,7 @@ future<> database::do_apply(schema_ptr s, const frozen_mutation& m, tracing::tra
             co_await coroutine::return_exception(std::runtime_error("view update generator not plugged to push updates"));
         }
 
-        auto lock_f = co_await coroutine::as_future(cf.push_view_replica_updates(_view_update_generator, s, m, timeout, std::move(tr_state), get_reader_concurrency_semaphore()));
+        auto lock_f = co_await coroutine::as_future(cf.push_view_replica_updates(_view_update_generator, s, effective_m, timeout, std::move(tr_state), get_reader_concurrency_semaphore()));
         if (lock_f.failed()) {
             auto ex = lock_f.get_exception();
             if (is_timeout_exception(ex)) {
@@ -1983,7 +1972,7 @@ future<> database::do_apply(schema_ptr s, const frozen_mutation& m, tracing::tra
     if (cl != nullptr && cf.durable_writes()) {
         std::exception_ptr ex;
         try {
-            commitlog_entry_writer cew(s, m, sync);
+            commitlog_entry_writer cew(s, effective_m, sync);
             auto f_h = co_await coroutine::as_future(cf.commitlog()->add_entry(uuid, cew, timeout));
             if (!f_h.failed()) {
                 h = f_h.get();
@@ -1996,14 +1985,14 @@ future<> database::do_apply(schema_ptr s, const frozen_mutation& m, tracing::tra
         if (ex) {
             if (is_timeout_exception(ex)) {
                 ++_stats->total_writes_timedout;
-                ex = wrap_commitlog_add_error<wrapped_timed_out_error>(cf.schema(), m, std::move(ex));
+                ex = wrap_commitlog_add_error<wrapped_timed_out_error>(cf.schema(), effective_m, std::move(ex));
             } else {
-                ex = wrap_commitlog_add_error<>(s, m, std::move(ex));
+                ex = wrap_commitlog_add_error<>(s, effective_m, std::move(ex));
             }
             co_await coroutine::exception(std::move(ex));
         }
     }
-    auto f = co_await coroutine::as_future(this->apply_in_memory(m, s, std::move(h), timeout));
+    auto f = co_await coroutine::as_future(this->apply_in_memory(effective_m, s, std::move(h), timeout));
     if (f.failed()) {
       auto ex = f.get_exception();
       if (try_catch<mutation_reordered_with_truncate_exception>(ex)) {

@@ -10,6 +10,9 @@
 #include "db/config.hh"
 #include "sstables/file_writer.hh"
 #include "utils/flush_queue.hh"
+#include "bytes_ostream.hh"
+#include "serializer.hh"
+#include "mutation/frozen_mutation.hh"
 #include "mutation/mutation_fragment.hh"
 #include "blob_buffered_writer.hh"
 #include "payload_info.hh"
@@ -77,8 +80,9 @@ public:
     bool is_shutdown() const noexcept { return _gate.is_closed(); }
 
     buffer_type acquire_buffer(size_t s, size_t alignment);
-    // return whether payload extract to blobstore or not
-    future<std::optional<bool>> add_payload_before_commitlog(const schema&, row&, size_t threshold);
+    // Extract inlined payloads >= threshold directly from frozen_mutation without unfreezing.
+    // Returns a metadata-only frozen_mutation if any row payload was extracted, or std::nullopt otherwise.
+    future<std::optional<frozen_mutation>> extract_payload_before_commitlog(const schema&, const frozen_mutation&, size_t threshold);
     future<std::optional<bool>> add_payload_on_flush(const schema&, row&, size_t threshold, lw_shared_ptr<payload_flush_state>&);
     void finish(lw_shared_ptr<db::payload_flush_state> state);
     future<> read_payload(const schema& schema, row& row);
@@ -177,6 +181,9 @@ public:
     future<bool> has_valid_header();
     bool sync_write() { return _desc.sync_write(); };
 
+    using serialized_bytes_view = ser::buffer_view<bytes_ostream::fragment_iterator>;
+    future<payload_pos> append(serialized_bytes_view payload_view, size_t size);
+
     future<payload_pos> append(managed_bytes_view payload_view, size_t size);
     future<fragmented_temporary_buffer> read(blob_offset_type offset, size_t size);
     future<> flush();
@@ -196,6 +203,10 @@ private:
     rwlock _lock; // used as a barrier between write & flush
     bool _sealed = false;
     bool _closed = false;
+
+    template <FragmentRange Range>
+    future<payload_pos> append_range(const Range& payload_range, size_t size);
+
     future<> do_flush(uint64_t pos);
 };
 

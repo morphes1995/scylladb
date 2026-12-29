@@ -11,6 +11,7 @@
 #include <boost/range/adaptor/reversed.hpp>
 
 #include "blob_file_impl.hh"
+#include "ser.hh"
 #include "utils/disk-error-handler.hh"
 #include "utils/runtime.hh"
 #include "checked-file-impl.hh"
@@ -385,13 +386,71 @@ db::blobstore::read_payload(const schema& schema, row& row) {
     set_live_cell(row, cols.payload, ts, fragmented_temporary_buffer::view(payload_buf));
 }
 
-future<std::optional<bool>>
-db::blobstore::add_payload_before_commitlog(const schema& schema, row& row, size_t threshold) {
+future<std::optional<frozen_mutation>>
+db::blobstore::extract_payload_before_commitlog(const schema& schema, const frozen_mutation& fm, size_t threshold) {
     auto gh = _gate.hold();
-    co_return co_await extract_and_append_payload(schema, row, threshold, [this](managed_bytes_view payload, size_t size) -> future<payload_pos> {
-        auto b = co_await writing_sync_write_blob(size);
-        co_return co_await b->append(payload, size);
-    });
+    auto in = ser::as_input_stream(fm.representation());
+    // only creates a cursor over the serialized frozen_mutation bytes
+    // does not do the partition content deserialization
+    auto mv = ser::deserialize(in, boost::type<ser::mutation_view>());
+    check_schema_version(mv.schema_version(), schema);
+    // cursor pointing solely to the <partition> section inside fm
+    auto mpv = mv.partition();
+
+    object_meta_columns cols(schema);
+    std::vector<extracted_row_info> extracted_rows;
+
+    size_t row_idx = 0;
+    for (auto cr : mpv.rows()) {
+        const size_t cur_idx = row_idx++;
+
+        bool is_inlined = false;
+        std::optional<serialized_live_cell_data> payload_cell;
+        for (auto cv : cr.cells().columns()) {
+            column_id cid = cv.id();
+            if (cid == cols.inlined->id) {
+                if (auto cell = try_read_live_atomic_cell(cv)) {
+                    is_inlined = cell->value.with_linearized([] (bytes_view bv) {
+                        return !bv.empty() && value_cast<bool>(boolean_type->deserialize(bv));
+                    });
+                }
+            } else if (cid == cols.payload->id) {
+                payload_cell = try_read_live_atomic_cell(cv);
+            }
+        }
+
+        if (!is_inlined) {
+            bslogger.debug("before add_payload to blobstore, payload is not inlined, skip");
+            continue;
+        }
+        if (!payload_cell) {
+            bslogger.warn("before add_payload to blobstore, inlined but not found payload, skip");
+            continue;
+        }
+
+        const size_t payload_size = payload_cell->value.size_bytes();
+        bslogger.debug("before append_payload, cf: {} actual payload size: {}, threshold {}",
+                       schema.cf_name(), payload_size, threshold);
+
+        auto b = co_await writing_sync_write_blob(payload_size);
+        auto pos = co_await b->append(payload_cell->value, payload_size);
+        bslogger.debug("payload appended to blob {}, offset {}", pos.blob_id, pos.offset);
+
+        extracted_rows.push_back(extracted_row_info{
+            .row_index = cur_idx,
+            .pos = pos,
+            .ts = payload_cell->ts,
+            .ttl_expiry = payload_cell->ttl_expiry,
+        });
+    }
+
+    if (extracted_rows.empty()) {
+        // fm unchanged
+        co_return std::nullopt;
+    }
+
+    // if payload extracted, rebuild the frozen mutation to return
+    co_return rebuild_extracted_frozen_mutation(fm.key(), mv, mpv, cols, extracted_rows);
 }
 
 future<std::optional<bool>>

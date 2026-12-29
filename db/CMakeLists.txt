@@ -16,6 +16,7 @@ target_sources(db
     blobstore/blobstore.cc
     blobstore/blob.cc
     blobstore/blob_buffered_writer.cc
+    blobstore/ser.cc
     data_listeners.cc
     functions/function.cc
     hints/internal/hint_endpoint_manager.cc

@@ -3720,6 +3720,29 @@ future<> storage_proxy::mutate(std::vector<mutation> mutations, db::consistency_
             .then(utils::result_into_future<result<>>);
 }
 
+future<> storage_proxy::mutate(std::vector<frozen_mutation_and_schema> mutations, db::consistency_level cl, clock_type::time_point timeout, tracing::trace_state_ptr tr_state, service_permit permit, db::allow_per_partition_rate_limit allow_limit) {
+    if (mutations.empty()) {
+        return make_ready_future<>();
+    }
+    auto type = mutations.size() == 1 ? db::write_type::SIMPLE : db::write_type::UNLOGGED_BATCH;
+    utils::latency_counter lc;
+    lc.start();
+
+    return mutate_prepare(std::move(mutations), cl, type, std::move(permit),
+            [this, tr_state, allow_limit] (frozen_mutation_and_schema& fm_a_s, db::consistency_level cl, db::write_type type, service_permit permit) mutable {
+                auto s = fm_a_s.s;
+                SCYLLA_ASSERT(!s->is_counter() && !s->cdc_options().enabled());
+                auto token = fm_a_s.fm.token(*s);
+                return create_write_response_handler_helper(std::move(s), token,
+                        std::make_unique<shared_mutation>(std::move(fm_a_s)),
+                        cl, type, tr_state, std::move(permit), allow_limit, is_cancellable::no);
+            }).then(utils::result_wrap([this, cl, timeout, tr_state] (storage_proxy::unique_response_handler_vector ids) mutable {
+        return mutate_begin(std::move(ids), cl, tr_state, timeout);
+    })).then_wrapped([this, p = shared_from_this(), lc, tr_state] (future<result<>> f) mutable {
+        return p->mutate_end(std::move(f), lc, get_stats(), std::move(tr_state));
+    }).then(utils::result_into_future<result<>>);
+}
+
 future<result<>> storage_proxy::mutate_result(std::vector<mutation> mutations, db::consistency_level cl, clock_type::time_point timeout, tracing::trace_state_ptr tr_state, service_permit permit, db::allow_per_partition_rate_limit allow_limit, bool raw_counters) {
     if (_cdc && _cdc->needs_cdc_augmentation(mutations)) {
         return _cdc->augment_mutation_call(timeout, std::move(mutations), tr_state, cl).then([this, cl, timeout, tr_state, permit = std::move(permit), raw_counters, cdc = _cdc->shared_from_this(), allow_limit](std::tuple<std::vector<mutation>, lw_shared_ptr<cdc::operation_result_tracker>>&& t) mutable {

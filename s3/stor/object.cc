@@ -1,6 +1,8 @@
 #include "s3/stor/object.hh"
 #include "s3/stor/common.hh"
 
+#include <algorithm>
+#include <array>
 #include <optional>
 #include <utility>
 
@@ -8,17 +10,22 @@
 #include <seastar/core/coroutine.hh>
 
 #include "bytes.hh"
+#include "bytes_ostream.hh"
 #include "cql3/result_set.hh"
 #include "db/consistency_level_type.hh"
 #include "dht/i_partitioner.hh"
 #include "gc_clock.hh"
+#include "idl/mutation.dist.hh"
+#include "idl/mutation.dist.impl.hh"
 #include "log.hh"
+#include "mutation/frozen_mutation.hh"
 #include "mutation/mutation.hh"
 #include "query-request.hh"
 #include "query-result-reader.hh"
 #include "schema/schema.hh"
 #include "service/client_state.hh"
 #include "service/storage_proxy.hh"
+#include "types/types.hh"
 #include "utils/assert.hh"
 
 namespace s3::stor {
@@ -128,6 +135,131 @@ future<> mutate_object(
 
     co_await proxy.mutate(
         std::vector<mutation>{std::move(m)},
+        db::consistency_level::ALL,
+        db::no_timeout,
+        nullptr,
+        empty_service_permit(),
+        db::allow_per_partition_rate_limit::yes);
+}
+
+static frozen_mutation build_put_object_frozen_mutation(
+        const schema& s,
+        partition_key pk,
+        const clustering_key& ck,
+        api::timestamp_type now,
+        int32_t size,
+        const sstring& etag,
+        const fragmented_temporary_buffer& payload) {
+    struct put_col {
+        column_id id;
+        bool is_payload;
+        bytes value;
+    };
+
+    std::array<put_col, 4> cols;
+    size_t col_count = 0;
+    auto add_col = [&] (const bytes& name, bool is_payload, bytes value) {
+        if (const column_definition* cdef = s.get_column_definition(name)) {
+            cols[col_count++] = put_col{cdef->id, is_payload, std::move(value)};
+        } else {
+            logger.warn("col {} didn't exist in {}", name, s.cf_name());
+        }
+    };
+
+    add_col(bytes("size"), false, int32_type->decompose(size));
+    add_col(bytes("etag"), false, utf8_type->decompose(etag));
+    add_col(bytes("payload"), true, bytes{});
+    add_col(bytes("inlined"), false, boolean_type->decompose(true));
+
+    // Scylla's serialized row wire format requires columns in strictly ascending column_id order.
+    std::sort(cols.begin(), cols.begin() + col_count, [] (const put_col& a, const put_col& b) {
+        return a.id < b.id;
+    });
+
+    const size_t initial_chunk_size = std::min<size_t>(payload.size_bytes() + 512, bytes_ostream::max_chunk_size());
+    bytes_ostream out_bytes(initial_chunk_size);
+    ser::writer_of_mutation<bytes_ostream> wom(out_bytes);
+    std::move(wom)
+        .write_table_id(s.id())
+        .write_schema_version(s.version())
+        .write_key(pk)
+        .partition([&] (auto mp_writer) {
+            auto rows_writer = std::move(mp_writer)
+                .write_tomb(tombstone{})
+                .start_static_row()
+                .skip_columns()
+                .end_static_row()
+                .skip_range_tombstones()
+                .start_rows();
+
+            auto cols_writer = rows_writer.add()
+                .write_key(ck)
+                .start_marker_no_marker()
+                .end_no_marker()
+                .write_deleted_at(tombstone{})
+                .start_cells()
+                .start_columns();
+
+            for (size_t i = 0; i < col_count; ++i) {
+                auto lc = cols_writer.add()
+                    .write_id(cols[i].id)
+                    .start_c_variant()
+                    .start_variant_live_cell()
+                    .write_created_at(now);
+                if (cols[i].is_payload) {
+                    std::move(lc)
+                        .write_fragmented_value(fragmented_temporary_buffer::view(payload))
+                        .end_live_cell()
+                        .end_variant()
+                        .end_column();
+                } else {
+                    std::move(lc)
+                        .write_value(cols[i].value)
+                        .end_live_cell()
+                        .end_variant()
+                        .end_column();
+                }
+            }
+
+            std::move(cols_writer)
+                .end_columns()
+                .end_cells()
+                .write_shadowable_deleted_at(tombstone{})
+                .end_deletable_row();
+
+            std::move(rows_writer).end_rows().end_mutation_partition();
+        })
+        .end_mutation();
+
+    return frozen_mutation(std::move(out_bytes), std::move(pk));
+}
+
+future<> put_object(
+    service::storage_proxy& proxy,
+    const utils::UUID& bucket_id,
+    const sstring& object,
+    int32_t shard_count,
+    int64_t version,
+    int32_t size,
+    const sstring& etag,
+    fragmented_temporary_buffer payload) {
+
+    schema_ptr schema = get_object_metadata_schema(proxy);
+
+    partition_key pk = make_object_pk(bucket_id, object, shard_count);
+    clustering_key ck = make_object_ck(object, version);
+    api::timestamp_type now = api::new_timestamp();
+
+    frozen_mutation fm = build_put_object_frozen_mutation(
+        *schema, std::move(pk), ck, now, size, etag, payload);
+    // Release HTTP receive buffers immediately now that they are serialized into `fm`,
+    // rather than pinning them across storage_proxy::mutate() disk/network I/O.
+    payload = {};
+
+    std::vector<frozen_mutation_and_schema> muts;
+    muts.push_back(frozen_mutation_and_schema{std::move(fm), std::move(schema)});
+    co_await proxy.mutate(
+        std::move(muts),
         db::consistency_level::ALL,
         db::no_timeout,
         nullptr,

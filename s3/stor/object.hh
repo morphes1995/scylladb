@@ -11,6 +11,7 @@
 #include "mutation/mutation_partition.hh"
 #include "timestamp.hh"
 #include "utils/UUID.hh"
+#include "utils/fragmented_temporary_buffer.hh"
 #include "utils/managed_bytes.hh"
 
 class schema;
@@ -49,5 +50,17 @@ seastar::future<> mutate_object(
     int32_t shard_count,
     int64_t version,
     row_mutation_handler populate_row);
+
+// Writes a new object metadata row directly as a frozen_mutation without building
+// an intermediate unfrozen mutation, releasing `payload` right after serialization.
+seastar::future<> put_object(
+    service::storage_proxy& proxy,
+    const utils::UUID& bucket_id,
+    const seastar::sstring& object,
+    int32_t shard_count,
+    int64_t version,
+    int32_t size,
+    const seastar::sstring& etag,
+    fragmented_temporary_buffer payload);
 
 } // namespace s3::stor

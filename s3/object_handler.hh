@@ -45,12 +45,6 @@ private:
         seastar::noncopyable_function<void(const std::string&, bytes_view, s3_op_handle_result&)> handle_cell);
 
     future<std::optional<payload_info>> read_and_hash_payload(input_stream<char>& stream, size_t size, bool compute_sha256);
-    void apply_live_cell(
-        const schema& s,
-        deletable_row& row,
-        const bytes& col_name,
-        api::timestamp_type now,
-        auto&& value);
 };
 
 } // namespace end

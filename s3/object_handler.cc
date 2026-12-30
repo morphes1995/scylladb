@@ -94,19 +94,6 @@ object_handler::read_and_hash_payload(input_stream<char>& stream, size_t size, b
     };
 }
 
-void object_handler::apply_live_cell(
-    const schema& s,
-    deletable_row& row,
-    const bytes& col_name,
-    api::timestamp_type now,
-    auto&& value) {
-    if (const column_definition* cdef = s.get_column_definition(col_name)) {
-        row.cells().apply(*cdef, atomic_cell::make_live(*cdef->type, now, std::forward<decltype(value)>(value)));
-    }else{
-        ologger.debug("col {} didn't exist in {}", col_name, s.cf_name());
-    }
-}
-
 
 future<s3_op_handle_result>
 object_handler::query_object_cells(
@@ -210,21 +197,15 @@ object_handler::handle_object_put(s3_req_state& req_state) {
             object, bucket, bucket_info.id, payload.md5sum, payload.buffer.size_bytes());
 
     try {
-        co_await stor::mutate_object(
+        co_await stor::put_object(
             _proxy,
             bucket_info.id,
             object,
             bucket_info.shard_count,
             object_version_clock::now(),
-            [&] (const schema& s, deletable_row& row, api::timestamp_type now) {
-                apply_live_cell(s, row, bytes("size"), now, int32_type->decompose(size));
-                apply_live_cell(s, row, bytes("etag"), now, utf8_type->decompose(payload.md5sum));
-                apply_live_cell(s, row, bytes("payload"), now, fragmented_temporary_buffer::view(payload.buffer));
-                // Release HTTP receive buffers immediately now that the cell owns its copy,
-                // rather than pinning them across storage_proxy::mutate() disk/network I/O.
-                payload.buffer = {};
-                apply_live_cell(s, row, bytes("inlined"), now, boolean_type->decompose(true));
-            });
+            size,
+            payload.md5sum,
+            std::move(payload.buffer));
     } catch (...) {
         co_return make_error_result(
             reply::status_type::internal_server_error,

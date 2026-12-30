@@ -587,6 +587,7 @@ public:
     * @param tr_state trace state handle
     */
     future<> mutate(std::vector<mutation> mutations, db::consistency_level cl, clock_type::time_point timeout, tracing::trace_state_ptr tr_state, service_permit permit, db::allow_per_partition_rate_limit allow_limit, bool raw_counters = false);
+    future<> mutate(std::vector<frozen_mutation_and_schema> mutations, db::consistency_level cl, clock_type::time_point timeout, tracing::trace_state_ptr tr_state, service_permit permit, db::allow_per_partition_rate_limit allow_limit);
 
     /**
     * See mutate. Does the same, but returns some exceptions

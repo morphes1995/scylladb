@@ -1,6 +1,9 @@
 #include "blob_buffered_writer.hh"
 #include "blob_file_impl.hh"
 #include "blobstore.hh"
+#include <algorithm>
+#include <array>
+#include <limits>
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/fstream.hh>
 #include <seastar/core/on_internal_error.hh>
@@ -26,13 +29,22 @@ future<> blob_buffered_writer::init(){
 }
 
 void blob_buffered_writer::write(const char* buf, size_t n) {
-    _blob->set_file_pos(_blob->get_file_pos() + n);
     _out.write(buf, n).get();
+    _blob->set_file_pos(_blob->get_file_pos() + n);
 }
 
 void blob_buffered_writer::write(bytes_view s) {
-    _blob->set_file_pos(_blob->get_file_pos() + s.size());
-    _out.write(reinterpret_cast<const char*>(s.begin()), s.size()).get();
+    write(reinterpret_cast<const char*>(s.begin()), s.size());
+}
+
+void blob_buffered_writer::write_zeros(size_t n) {
+    static constexpr size_t zero_buf_size = 4096;
+    static const std::array<char, zero_buf_size> zero_buf{};
+    while (n > 0) {
+        const size_t chunk = std::min(n, zero_buf.size());
+        write(zero_buf.data(), chunk);
+        n -= chunk;
+    }
 }
 
 sstring blob_buffered_writer::get_filename() {
@@ -41,10 +53,9 @@ sstring blob_buffered_writer::get_filename() {
 
 payload_pos
 blob_buffered_writer::append_record(managed_bytes_view payload, size_t size, lw_shared_ptr<payload_flush_state>& state) {
-    auto lock = get_units(_mutex, 1).get();
     SCYLLA_ASSERT(!_closed);
 
-    if(state->current_blob != get_filename()){
+    if (state->current_blob != get_filename()) {
         state->bytes = 0;
         state->current_blob = get_filename();
     }
@@ -53,10 +64,7 @@ blob_buffered_writer::append_record(managed_bytes_view payload, size_t size, lw_
         // blob file header info
         write(reinterpret_cast<const char*>(&blob::blob_header_magic), sizeof(blob::blob_header_magic));
         // reserved header space
-        auto padding = blob::blob_header_size - sizeof(blob::blob_header_magic);
-        auto padding_data = temporary_buffer<char>(padding);
-        std::memset(padding_data.get_write(), 0, padding_data.size());
-        write(padding_data.get(), padding_data.size());
+        write_zeros(blob::blob_header_size - sizeof(blob::blob_header_magic));
     }
 
     state->bytes += size;
@@ -76,32 +84,29 @@ blob_buffered_writer::append_record(managed_bytes_view payload, size_t size, lw_
 
 
 void blob_buffered_writer::finish(lw_shared_ptr<db::payload_flush_state> state) {
-    auto lock = get_units(_mutex, 1).get();
     SCYLLA_ASSERT(!_closed);
 
-    if(state->current_blob != get_filename()){
+    if (state->current_blob != get_filename()) {
         return;
     }
 
-    uint32_t flush_marker = std::numeric_limits<uint32_t>::max();
-    write(reinterpret_cast<const char*>(&flush_marker), sizeof(flush_marker));
-    // padding buffer in output_stream , make sure dma aligned
-    auto padding = align_up(_blob->get_file_pos() , _blob->get_alignment()) - _blob->get_file_pos();
-    if(padding > 0){
-        bbwlogger.debug("padding {} bytes to output_stream when blob_buffered_writer finish", padding);
-        auto padding_data = temporary_buffer<char>(padding);
-        std::memset(padding_data.get_write(), 0, padding_data.size());
-        write(padding_data.get(), padding_data.size());
-    }
-
     try {
+        uint32_t flush_marker = std::numeric_limits<uint32_t>::max();
+        write(reinterpret_cast<const char*>(&flush_marker), sizeof(flush_marker));
+        // Pad output_stream buffer to DMA alignment boundary.
+        const auto padding = align_up(_blob->get_file_pos(), _blob->get_alignment()) - _blob->get_file_pos();
+        if (padding > 0) {
+            bbwlogger.debug("padding {} bytes to output_stream when blob_buffered_writer finish", padding);
+            write_zeros(padding);
+        }
+
         SCYLLA_ASSERT(_blob->get_file_pos() % _blob->get_alignment() == 0);
         if (_blob->get_file_pos() >= _blob->get_max_size()) {
-            // file size reach the limit, flush and close the stream
+            // file size reached the limit, flush and close the stream
             flush_and_close();
             _blob->mark_flushed();
             _blob->set_sealed();
-            // re-init output_stream base on new writing blob
+            // re-init output_stream based on new writing blob
             init().get();
         } else {
             // only flush, output_stream on the current blob can still appendable
@@ -137,7 +142,6 @@ void blob_buffered_writer::flush_and_close() {
 }
 
 future<> blob_buffered_writer::close() {
-    auto lock = co_await get_units(_mutex, 1);
     if (_closed) {
         co_return;
     }

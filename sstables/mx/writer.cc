@@ -1321,7 +1321,7 @@ stop_iteration writer::consume(clustering_row&& cr) {
 
 
     if(_blobstore != nullptr && _schema.is_s3_object_meta_table()){
-        _blobstore->add_payload_on_flush(_schema, cr.cells(), _cfg.object_payload_extract_threshold_when_flush, _payload_flush_state).get();
+        _blobstore->add_payload_on_flush(_schema, cr.cells(), 0, _payload_flush_state).get();
     }
 
     write_clustered(cr);
@@ -1472,6 +1472,9 @@ stop_iteration writer::consume_end_of_partition() {
 }
 
 void writer::consume_end_of_stream() {
+    if (_payload_flush_state->bytes > 0) {
+        _blobstore->finish(_payload_flush_state);
+    }
     _cfg.monitor->on_data_write_completed();
 
     seal_summary(_sst._components->summary, std::move(_first_key), std::move(_last_key), _index_sampling_state).get();
@@ -1488,9 +1491,6 @@ void writer::consume_end_of_stream() {
         _sst._schema->get_partitioner().name(), _sst._schema->bloom_filter_fp_chance(),
         _sst._schema, _sst.get_first_decorated_key(), _sst.get_last_decorated_key(), _enc_stats);
     close_data_writer();
-    if (_payload_flush_state->bytes > 0) {
-        _blobstore->finish(_payload_flush_state);
-    }
     _sst.write_summary();
     _sst.maybe_rebuild_filter_from_index(_num_partitions_consumed);
     _sst.write_filter();

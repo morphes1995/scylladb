@@ -150,7 +150,9 @@ sstable_writer_config sstables_manager::configure_writer(sstring origin) const {
 
     cfg.origin = std::move(origin);
 
-    cfg.object_payload_extract_threshold_when_flush = _db_config.object_payload_extract_threshold_when_flush();
+    // Hardcode to 0 so all non-empty payloads are uninlined on memtable flush,
+    // ensuring compaction/streaming never contend on blob_buffered_writer.
+    cfg.object_payload_extract_threshold_when_flush = 0;
 
     return cfg;
 }

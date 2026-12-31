@@ -12,12 +12,12 @@ class blobstore;
 class blob;
 using blob_ptr = ::shared_ptr<blob>;
 
-// leverage file_data_sink_impl, append payload data to blob file in buffered fashion
-// method Must be called in a seastar thread, except close and destructor
+// Leverage file_data_sink_impl to append payload data to blob files in buffered fashion.
+// Serialized externally by dirty_memory_manager::_flush_serializer(1) (memtable flushes only,
+// since flushed rows (rows in sstables ) are always uninlined);
+// methods must be called in a seastar thread, except close and destructor.
 class blob_buffered_writer {
     blobstore* _bs;
-    // protect the output_stream in multi fiber case
-    semaphore _mutex{1};
     output_stream<char> _out;
     blob_ptr _blob;
     bool _closed = true;
@@ -46,6 +46,7 @@ public:
 private:
     void write(const char* buf, size_t n);
     void write(bytes_view s);
+    void write_zeros(size_t n);
     sstring get_filename();
     void flush_and_close();
 };

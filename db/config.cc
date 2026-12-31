@@ -1150,9 +1150,9 @@ db::config::config(std::shared_ptr<db::extensions> exts)
     , max_active_blob_flushes(this, "max_active_blob_flushes", value_status::Used, 5, "when payload append to blob file, limit the max concurrent flush number each shard, ""default is 5 according to cl, higher concurrent flush may increase latency")
 
     , blob_writer_buffer_size(this, "blob_writer_buffer_size", value_status::Used, 128 * 1024, "buffer size of buffered blob writer")
-    , blob_writer_buffer_write_behind(this, "blob_writer_buffer_write_behind", value_status::Used, 256, "max number flushing buffers for a blob writer")
-    , object_payload_extract_threshold_when_flush(this, "object_payload_extract_threshold_when_flush", value_status::Used, 0,
-                                                 "object payload will extract to blobstore when memtable flush if it's size greater than or equal to this param")
+    , blob_writer_buffer_write_behind(this, "blob_writer_buffer_write_behind", value_status::Used, 10, "max number of write-behind buffers for a blob writer")
+    , object_payload_extract_threshold_when_flush(this, "object_payload_extract_threshold_when_flush", value_status::Unused, 0,
+                                                 "deprecated/unused: payloads are always extracted (threshold hardcoded to 0) on memtable flush")
 
     , sanitizer_report_backtrace(this, "sanitizer_report_backtrace", value_status::Used, false,
             "In debug mode, report log-structured allocator sanitizer violations with a backtrace. Slow.")

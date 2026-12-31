@@ -70,6 +70,8 @@ public:
     using blob_ptr = ::shared_ptr<blob>;
     using buffer_type = fragmented_temporary_buffer;
     static constexpr size_t default_max_fragment_size = 128 * 1024;
+    static constexpr size_t max_dma_write_chunk_size = 1024 * 1024;
+    static constexpr size_t max_pooled_dma_buffers = 128;
 
     blobstore_config _cfg;
     blobstore(blobstore_config &&cfg);
@@ -80,6 +82,7 @@ public:
     bool is_shutdown() const noexcept { return _gate.is_closed(); }
 
     buffer_type acquire_buffer(size_t s, size_t alignment);
+    void release_buffer(buffer_type&& buf, size_t alignment) noexcept;
     // Extract inlined payloads >= threshold directly from frozen_mutation without unfreezing.
     // Returns a metadata-only frozen_mutation if any row payload was extracted, or std::nullopt otherwise.
     future<std::optional<frozen_mutation>> extract_payload_before_commitlog(const schema&, const frozen_mutation&, size_t threshold);
@@ -103,6 +106,10 @@ private:
 
     using timeout_exception_factory = default_timeout_exception_factory;
     basic_semaphore<timeout_exception_factory> _active_blob_flush_semaphore;
+
+    // only cache buffer with fixed size of default_max_fragment_size
+    std::vector<temporary_buffer<char>> _dma_buffer_pool;
+    size_t _dma_buffer_pool_alignment = 0;
 
     seastar::gate _gate;
     std::optional<seastar::shared_promise<>> _shutdown_promise;
@@ -183,8 +190,6 @@ public:
 
     using serialized_bytes_view = ser::buffer_view<bytes_ostream::fragment_iterator>;
     future<payload_pos> append(serialized_bytes_view payload_view, size_t size);
-
-    future<payload_pos> append(managed_bytes_view payload_view, size_t size);
     future<fragmented_temporary_buffer> read(blob_offset_type offset, size_t size);
     future<> flush();
     future<> close();
@@ -204,8 +209,8 @@ private:
     bool _sealed = false;
     bool _closed = false;
 
-    template <FragmentRange Range>
-    future<payload_pos> append_range(const Range& payload_range, size_t size);
+    future<> dma_write_all(uint64_t offset, std::vector<iovec>& iovecs, size_t len);
+    future<> do_append_chunks(uint64_t off, uint32_t payload_size, bool write_header, size_t total_aligned, size_t padding, serialized_bytes_view payload_view);
 
     future<> do_flush(uint64_t pos);
 };

@@ -76,7 +76,7 @@ db::blobstore::blobstore(blobstore_config &&cfg):
     ,_sync_write_blobs_reserver(make_ready_future<>())
     ,_active_blob_flush_semaphore(_cfg.max_active_blob_flushes)
 {
-
+    _dma_buffer_pool.reserve(max_pooled_dma_buffers);
 }
 
 db::blobstore::~blobstore() {
@@ -247,6 +247,8 @@ future<> db::blobstore::do_shutdown() {
     for (auto& [id, b] : non_sync_blobs) {
         co_await b->close();
     }
+
+    _dma_buffer_pool.clear();
 }
 
 
@@ -718,16 +720,43 @@ db::blobstore::buffer_type db::blobstore::acquire_buffer(size_t s, size_t alignm
     size_t tail_buffer_size = s % default_max_fragment_size;
     auto fragment_count = s / default_max_fragment_size;
     std::vector<temporary_buffer<char>> buffers;
-    buffers.reserve(fragment_count);
+    buffers.reserve(fragment_count + (tail_buffer_size ? 1 : 0));
     while (buffers.size() < fragment_count) {
-        buffers.emplace_back(temporary_buffer<char>::aligned(alignment, default_max_fragment_size));
+        if (!_dma_buffer_pool.empty() && _dma_buffer_pool_alignment == alignment) {
+            buffers.emplace_back(std::move(_dma_buffer_pool.back()));
+            _dma_buffer_pool.pop_back();
+        } else {
+            buffers.emplace_back(temporary_buffer<char>::aligned(alignment, default_max_fragment_size));
+        }
     }
-    if(tail_buffer_size){
+    if (tail_buffer_size) {
         buffers.emplace_back(temporary_buffer<char>::aligned(alignment, tail_buffer_size));
     }
 
-    bslogger.debug("Allocated {} k buffer", s / 1024);
+    bslogger.debug("Allocated {} k buffer (pool remaining: {})", s / 1024, _dma_buffer_pool.size());
     return fragmented_temporary_buffer(std::move(buffers), s);
+}
+
+void db::blobstore::release_buffer(buffer_type&& buf, size_t alignment) noexcept {
+    if (is_shutdown()) {
+        return;
+    }
+    if (_dma_buffer_pool_alignment == 0) {
+        _dma_buffer_pool_alignment = alignment;
+    }
+    if (_dma_buffer_pool_alignment != alignment) {
+        bslogger.warn("_dma_buffer_pool_alignment {} != alignment {}", _dma_buffer_pool_alignment, alignment);
+        return;
+    }
+    auto frags = std::move(buf).release();
+    for (auto& frag : frags) {
+        if (_dma_buffer_pool.size() >= max_pooled_dma_buffers) {
+            break;
+        }
+        if (frag.size() == default_max_fragment_size) {
+            _dma_buffer_pool.emplace_back(std::move(frag));
+        }
+    }
 }
 
 

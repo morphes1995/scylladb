@@ -1,5 +1,7 @@
 #include "blobstore.hh"
 #include "utils/flush_queue.hh"
+#include <algorithm>
+#include <stdexcept>
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/fstream.hh>
 #include "errors.hh"
@@ -128,99 +130,182 @@ db::blob::has_valid_header(){
     co_return true;
 }
 
-template <FragmentRange Range>
-future<db::payload_pos>
-db::blob::append_range(const Range& payload_range, size_t size) {
-    SCYLLA_ASSERT(_desc.sync_write());
-    uint32_t payload_size = size;
-    size_t overhead_size = payload_overhead_size;
-    if(_file_pos == 0 ){
-        overhead_size += blob_header_size;
-    }
-    size += overhead_size;
-
-    // pos return the payload data offset
-    payload_pos pos(_desc.id(), _file_pos + overhead_size);
-    blogger.debug("writing to {}:{}", _desc.filename(), _file_pos);
-
-    auto size_aligned = align_up(size, _alignment);
-    auto padding = size_aligned - size;
-    blobstore::buffer_type buffers = _bs->acquire_buffer(size_aligned, _alignment);
-    auto out = buffers.get_ostream();
-
-    if(_file_pos == 0){
-        // blob file header info
-        out.write(reinterpret_cast<const char*>(&blob_header_magic), sizeof(blob_header_magic));
-        out.fill(0, blob_header_size - sizeof(blob_header_magic)); // reserved space
-    }
-    out.write(reinterpret_cast<const char*>(&payload_size), sizeof(payload_size));
-    // todo: add crc and payload object meta info
-    for (bytes_view fragment : payload_range) {
-        out.write(reinterpret_cast<const char*>(fragment.data()), fragment.size());
-    }
-    out.fill(0, padding);
-    SCYLLA_ASSERT(out.size() == buffers.size_bytes() - size_aligned);
-
-    std::vector<iovec> iovecs;
-    for(auto &buf: buffers){
-        iovecs.emplace_back(iovec{ const_cast<char *>(buf.get()), buf.size() });
-    }
-
-    auto off = _file_pos;
-    _file_pos += size_aligned;
-    auto flush_pos_tmp = _file_pos;
-    // The write will be allowed to start now, but flush (below) must wait for not only this,
-    // but all previous write/flush pairs.
-    co_await _pending_ops.run_with_ordered_post_op(off, [&, frag_max_size = blobstore::default_max_fragment_size]() -> future<> {
-        if(_bs->_cfg.debug_omit_payload_dma_write){
-            blogger.debug("blob dma write omitted, only debug purpose");
-            _file_pos = off; // do not advance _file_pos
-            co_return;
-        }
-
-        uint64_t written = 0;
-         for(;;){
-            try {
-                auto bytes = co_await _f.dma_write(off + written, iovecs);
-                if (written + bytes == size_aligned) {
-                    blogger.debug("payload fully written to {}", _desc.filename());
-                    break;
-                }
-
-                SCYLLA_ASSERT(bytes % _alignment == 0);
-                // handle partially write
-                auto c = bytes / frag_max_size;
-                auto r = bytes % frag_max_size;
-                // remove written iovec
-                iovecs.erase(iovecs.begin(), iovecs.begin() + c);
-                // update partially written iovec
-                char* iov_base = reinterpret_cast<char*>(iovecs.front().iov_base);
-                iovecs.front().iov_base = iov_base + r;
-                iovecs.front().iov_len -= r;
-
-                written += bytes;
-                blogger.warn("payload partial write of {} to {} at {}, rest {}/{} bytes ", bytes, _desc.filename(),  off + written, size_aligned - written, size_aligned);
-                continue;
-            } catch (...) {
-                blogger.error("Failed to persist payload to blob for {}: {}", _desc.filename(), std::current_exception());
-                throw;
+// Submits O_DIRECT write(s) from `iovecs` at `offset` until all `len` bytes are persisted,
+// advancing `iovecs` across any partial/short writes.
+future<> db::blob::dma_write_all(uint64_t offset, std::vector<iovec>& iovecs, size_t len) {
+    uint64_t written = 0;
+    while (written < len) {
+        try {
+            auto bytes = co_await _f.dma_write(offset + written, iovecs);
+            if (bytes == 0) [[unlikely]] {
+                throw std::runtime_error(format("blob dma_write returned 0 for {} at offset {}", _desc.filename(), offset + written));
             }
-        }
-     }, [&]() -> future<> {
-        co_await do_flush(flush_pos_tmp);
-     });
+            written += bytes;
+            if (written == len) {
+                break;
+            }
 
-    co_return pos;
+            SCYLLA_ASSERT(bytes % _alignment == 0);
+            // Drop fully written iovecs and advance the first remaining iovec past the partial write.
+            // We use only the incremental bytes returned by this dma_write call
+            // to strip those newly-written bytes off the front of iovecs
+            size_t rem = bytes;
+            size_t drop = 0;
+            while (drop < iovecs.size() && rem >= iovecs[drop].iov_len) {
+                rem -= iovecs[drop].iov_len;
+                ++drop;
+            }
+            // remove fully written iovec
+            iovecs.erase(iovecs.begin(), iovecs.begin() + drop);
+            if (rem > 0) {
+                // update partically written iovec's base and len
+                iovecs.front().iov_base = static_cast<char*>(iovecs.front().iov_base) + rem;
+                iovecs.front().iov_len -= rem;
+            }
+            blogger.warn("payload partial write of {} to {} at {}, rest {}/{} bytes",
+                         bytes, _desc.filename(), offset + written, len - written, len);
+        } catch (...) {
+            blogger.error("Failed to persist payload to blob for {}: {}", _desc.filename(), std::current_exception());
+            throw;
+        }
+    }
 }
 
-future<db::payload_pos>
-db::blob::append(managed_bytes_view payload_view, size_t size) {
-    return append_range(fragment_range(payload_view), size);
+// Streams a single sync-blob record into the pre-reserved file range [off, off + total_aligned)
+// in <= max_dma_write_chunk_size (1 MB) O_DIRECT DMA batches:
+//
+//   [optional 4 KB blob header (only when off == 0)]
+//   [4 B payload_size]
+//   [payload bytes from payload_view]
+//   [zero padding up to _alignment boundary]
+//
+// A single bounded DMA buffer (<= 1 MB) is acquired from the shard pool, reused across all chunks
+// of this payload, and returned immediately when this coroutine exits — before _pending_ops waits
+// for earlier writes or runs do_flush().
+future<> db::blob::do_append_chunks(uint64_t off, uint32_t payload_size, bool write_header, size_t total_aligned, size_t padding, serialized_bytes_view payload_view) {
+    if (_bs->_cfg.debug_omit_payload_dma_write) {
+        blogger.debug("blob dma write omitted, only debug purpose");
+        _file_pos = off; // do not advance _file_pos
+        co_return;
+    }
+
+    // Acquire one aligned buffer sized to the smaller of total record size and 1 MB, and ensure
+    // it is returned to the shard DMA pool on both normal completion and error paths.
+    const size_t max_chunk = align_down(blobstore::max_dma_write_chunk_size, _alignment);
+    const size_t buf_cap = std::min(total_aligned, max_chunk);
+    blobstore::buffer_type buffers = _bs->acquire_buffer(buf_cap, _alignment);
+    auto release_buf = defer([this, &buffers]() noexcept {
+        if (!buffers.empty()) {
+            _bs->release_buffer(std::move(buffers), _alignment);
+        }
+    });
+
+    // Cursor state carried across chunk iterations so source fragments that straddle a 1 MB
+    // chunk boundary are split cleanly without linearizing payload_view.
+    auto frag_it = payload_view.begin();
+    const auto frag_end = payload_view.end();
+    bytes_view cur_frag;
+    bool size_pending = true;
+    size_t padding_remaining = padding;
+
+    std::vector<iovec> iovecs;
+    uint64_t chunk_off = 0;
+    while (chunk_off < total_aligned) {
+        // each loop handle chunk_len bytes
+        const size_t chunk_len = std::min(total_aligned - chunk_off, buf_cap);
+        auto out = buffers.get_ostream();
+        size_t space_available = chunk_len;
+
+        // 1. Pack header (chunk 0 of an empty blob only) and 4-byte payload length prefix.
+        if (write_header) {
+            SCYLLA_ASSERT(space_available >= blob_header_size);
+            out.write(reinterpret_cast<const char*>(&blob_header_magic), sizeof(blob_header_magic));
+            out.fill(0, blob_header_size - sizeof(blob_header_magic)); // reserved space
+            space_available -= blob_header_size;
+            write_header = false;
+        }
+        if (size_pending) {
+            SCYLLA_ASSERT(space_available >= sizeof(payload_size));
+            out.write(reinterpret_cast<const char*>(&payload_size), sizeof(payload_size));
+            space_available -= sizeof(payload_size);
+            size_pending = false;
+        }
+
+        // 2. Copy payload bytes from serialized fragments until this chunk is full or payload ends.
+        // todo: add crc and payload object meta info
+        while (space_available > 0 && (frag_it != frag_end || !cur_frag.empty())) {
+            if (cur_frag.empty()) {
+                cur_frag = *frag_it;
+                ++frag_it;
+                continue;
+            }
+            const size_t n = std::min(space_available, cur_frag.size());
+            out.write(reinterpret_cast<const char*>(cur_frag.data()), n);
+            cur_frag.remove_prefix(n);
+            space_available -= n;
+        }
+
+        // 3. Zero-pad the tail of the final chunk to the DMA alignment boundary.
+        if (space_available > 0) {
+            SCYLLA_ASSERT(padding_remaining >= space_available);
+            out.fill(0, space_available);
+            padding_remaining -= space_available;
+            space_available = 0;
+        }
+
+        // 4. Build iovecs covering only the populated [0, chunk_len) prefix of `buffers`
+        // (on the final chunk of a multi-chunk write, chunk_len may be smaller than buf_cap).
+        iovecs.clear();
+        size_t iov_rem = chunk_len;
+        for (auto& buf : buffers) {
+            if (iov_rem == 0) {
+                break;
+            }
+            const size_t n = std::min(iov_rem, buf.size());
+            iovecs.emplace_back(iovec{ const_cast<char*>(buf.get()), n });
+            iov_rem -= n;
+        }
+        SCYLLA_ASSERT(iov_rem == 0);
+
+        // 5. Submit O_DIRECT write(s) until the entire chunk_len is persisted, handling short writes.
+        co_await dma_write_all(off + chunk_off, iovecs, chunk_len);
+
+        chunk_off += chunk_len;
+    }
+    SCYLLA_ASSERT(frag_it == frag_end && cur_frag.empty() && padding_remaining == 0);
+    blogger.debug("payload fully written to {}", _desc.filename());
 }
 
 future<db::payload_pos>
 db::blob::append(serialized_bytes_view payload_view, size_t size) {
-    return append_range(payload_view, size);
+    SCYLLA_ASSERT(_desc.sync_write());
+    const uint32_t payload_size = size;
+    const bool write_header = (_file_pos == 0);
+    size_t overhead_size = payload_overhead_size + (write_header ? blob_header_size : 0);
+    const size_t total_unaligned = size + overhead_size;
+    const size_t total_aligned = align_up(total_unaligned, _alignment);
+    const size_t padding = total_aligned - total_unaligned;
+
+    // pos returns the payload data offset
+    const payload_pos pos(_desc.id(), _file_pos + overhead_size);
+    blogger.debug("writing to {}:{} (payload {}, aligned {})", _desc.filename(), _file_pos, payload_size, total_aligned);
+
+    const auto off = _file_pos;
+    _file_pos += total_aligned;
+    const auto flush_pos_tmp = _file_pos;
+
+    // The write will be allowed to start now,
+    // flush (below) must wait for all previous write/flush pairs.
+    co_await _pending_ops.run_with_ordered_post_op(
+        off,
+        [this, off, payload_size, write_header, total_aligned, padding, payload_view = std::move(payload_view)]() mutable {
+            return do_append_chunks(off, payload_size, write_header, total_aligned, padding, std::move(payload_view));
+        },
+        [this, flush_pos_tmp]() {
+            return do_flush(flush_pos_tmp);
+        });
+
+    co_return pos;
 }
 
 future<> db::blob::do_flush(uint64_t pos) {
